@@ -1,6 +1,6 @@
 # Flower
 
-该死的恋爱脑还没找着对象
+那个该死的恋爱脑至今没有找着对象
 
 ![花束](docs/images/bouquet-hd.png)
 
