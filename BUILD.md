@@ -1,6 +1,6 @@
 # 开发与构建（BUILD）
 
-一个好玩的小项目：ESP-Mosaico 互动 IDEA「该死的念爱脑没找到对象」。本文档面向想在 Mac 上运行模拟器、改代码、编译固件或发布到 Mosaico Ideas 的同学。
+一个好玩的小项目：ESP-Mosaico 互动 IDEA **Flower** —— 该死的恋爱脑还没找着对象。本文档面向想在 Mac 上运行模拟器、改代码、编译固件或发布到 Mosaico Ideas 的同学。
 
 ## 目录结构
 

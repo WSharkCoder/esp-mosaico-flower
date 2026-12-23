@@ -1,34 +1,10 @@
-# 该死的念爱脑没找到对象
+# Flower
 
-> 碎冰蓝玫瑰 · 33 朵 · 花语：冰心玉洁，梦中花海
+该死的恋爱脑还没找着对象
 
-![碎冰蓝玫瑰花束](docs/images/bouquet-hd.png)
+![花束](docs/images/bouquet-hd.png)
 
-一块 480×480 圆角屏上的互动花束：**摇一摇唤醒，再摇吹散，轻晃摇曳，轻点见花语。**
-
-没有按钮，没有菜单。熄屏时它只是一块安静的黑。摇一摇，四角礼花筒依次亮起、蓄力、齐射，700 片花瓣与 410 片亮片像潮水一样漫过整块屏幕；潮水退去，33 朵碎冰蓝玫瑰在花墙尽头现身。落在花束上的花瓣赖着不走？再摇一摇，一口气全部吹散。上下左右轻晃，花束跟着你的手轻轻摆动；轻点屏幕，一行花语慢慢浮现——
-
-> 碎冰蓝玫瑰 · 33 朵 · 花语：冰心玉洁，梦中花海
-
-放着不管，画面会慢慢暗下去，回到纯黑，等下一次摇一摇。
-
-## 怎么玩
-
-| 你做什么 | 它怎么回应 |
-| --- | --- |
-| 熄屏时摇一摇 | 四角礼花筒亮起 → 蓄力 0.36 秒 → 齐射；花瓣与亮片铺满全屏，随后花束现身 |
-| 落定后再摇一摇 | 落在花束上的花瓣与亮片被全部吹散，只剩花束 |
-| 上下 / 左右轻晃 | 花束随风摇曳，带一点回弹与柔光 |
-| 轻点屏幕 | 一行花语浮现 |
-| 放着不动 | 文字淡出、画面渐暗，回到纯黑熄屏 |
-
-## 运行画面（Mac 模拟器实拍）
-
-Mac 上运行的 `preview.html` 模拟器控制台：
-
-![Mac 模拟器](docs/images/run-mac-simulator.png)
-
-下面是在 Mac 上运行模拟器时实际渲染的 480×480 画面（与真机同一套 C 代码实时绘制）：
+## Mac 模拟器实拍
 
 | 礼花筒亮起 | 花瓣铺满屏 | 花束现身 |
 | :---: | :---: | :---: |
@@ -38,20 +14,14 @@ Mac 上运行的 `preview.html` 模拟器控制台：
 | :---: | :---: | :---: |
 | ![](docs/images/run-09-scatter.png) | ![](docs/images/run-11-sway-lr.png) | ![](docs/images/run-12-tap.png) |
 
+![Mac 模拟器](docs/images/run-mac-simulator.png)
+
 ## 高清效果图
 
-| 碎冰蓝玫瑰 · 33 朵 | 花瓣如潮 | 冰心玉洁，梦中花海 |
+| | | |
 | :---: | :---: | :---: |
-| ![花束](release/website/cover-bouquet.png) | ![花瓣铺满屏幕](release/website/cover-petal-storm.png) | ![花语](release/website/cover-flower-language.png) |
+| ![](release/website/cover-bouquet.png) | ![](release/website/cover-petal-storm.png) | ![](release/website/cover-flower-language.png) |
 
 ![高清花束](docs/images/bouquet-hd.png)
 
-## 关于这个装置
-
-- 硬件：ESP-Mosaico（ESP32-S31 / 480×480 R60 圆角屏 / CST9217 触摸 / BMI270 IMU），完全离线运行，无音频
-- 多花种数据驱动：每片花瓣的形状、颜色、翻转、飘落和落点都由烘焙数据驱动（当前内置碎冰蓝玫瑰 33 朵：1057 片花瓣、600 片亮片、28 种花瓣轮廓）
-- 主流程、摇曳、轻点、回黑全链路真机验证通过
-
-## 自己跑一跑
-
-想在 Mac 上运行模拟器、编译固件或烧录真机，请看 [BUILD.md](BUILD.md)。
+搭建与运行见 [BUILD.md](BUILD.md)。
