@@ -1,0 +1,37 @@
+{
+  "schema": "mosaico-ideas/project-release/1",
+  "project": {
+    "title": "该死的念爱脑没找到对象",
+    "content_type": "software",
+    "category_id": 29,
+    "tags": [
+      "碎冰蓝玫瑰",
+      "摇一摇",
+      "互动装置",
+      "ESP-Mosaico",
+      "花语"
+    ]
+  },
+  "firmware": "build/flower-system-update.irisfw",
+  "website": {
+    "readme": "release/website/readme.md",
+    "covers": [
+      "release/website/cover-bouquet.png",
+      "release/website/cover-petal-storm.png",
+      "release/website/cover-flower-language.png"
+    ]
+  },
+  "device": {
+    "default_locale": "zh-CN",
+    "presentations": {
+      "zh-CN": {
+        "mode": "prebuilt",
+        "display": "release/device/zh-CN/display.json"
+      },
+      "en": {
+        "mode": "prebuilt",
+        "display": "release/device/en/display.json"
+      }
+    }
+  }
+}

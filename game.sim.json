@@ -1,0 +1,23 @@
+{
+  "schema": "raylib-lite-game-sim/v1",
+  "preview": "preview.html",
+  "sources": [
+    "main/game_entry.c",
+    "components/app_game/app_game.c",
+    "components/app_game/particle_model.c",
+    "components/app_game/flower_registry.c",
+    "components/app_game/generated/flower_rose33_def.c",
+    "components/app_game/generated/flower_rose33_exit_petals.c",
+    "components/app_game/generated/flower_rose33_land_petals.c",
+    "components/app_game/generated/flower_rose33_drift_petals.c",
+    "components/app_game/generated/flower_rose33_exit_confetti.c",
+    "components/app_game/generated/flower_rose33_land_confetti.c",
+    "components/app_game_runtime/app_game_runtime.c",
+    "components/app_game_runtime/render_assets.c",
+    "components/app_game_runtime/render_burst.c",
+    "components/app_game_runtime/render_scene.c",
+    "components/app_game_runtime/render_fast.c",
+    "components/app_game_runtime/render_prerender.c",
+    "components/app_game_runtime/generated/fx_rose33_data.c"
+  ]
+}

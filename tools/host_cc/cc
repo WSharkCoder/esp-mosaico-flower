@@ -1,0 +1,12 @@
+#!/bin/sh
+# Host C compiler shim for `python mosaico.py game sim`.
+# Apple Clang 21 enables -Wmisleading-indentation under -Wall, which turns the
+# pinned Engine's own src/renderer/raylib_lite_renderer.c (compiled with
+# -Werror by host/run_game.py) into a hard error. Prepend this directory to
+# PATH to add the suppression only for the Host simulator build; firmware
+# builds use the ESP-IDF toolchain and do not use this shim.
+REAL_CC=/usr/bin/clang
+for candidate in /usr/bin/cc /usr/bin/gcc /usr/bin/clang; do
+    if [ -x "$candidate" ]; then REAL_CC="$candidate"; break; fi
+done
+exec "$REAL_CC" "$@" -Wno-misleading-indentation
