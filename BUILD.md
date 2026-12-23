@@ -81,7 +81,7 @@ PYTHONPATH="$PWD/.tools/venv/lib/python3.12/site-packages" \
 
 - 视觉按 v11 定稿逐像素复刻；Host 与真机共用同一份 C 模型/渲染代码。
 - 时间轴（设计秒）：OFF 纯黑 → 摇一摇唤醒 0.6 → 蓄力 → 1.1333 四角齐射 → 1.8933 花束显露 → 3.2834 落定 → 再摇吹散 4.633 → 摇曳 → 轻点花语 → 2.31 秒后回黑循环。
-- IMU 阈值：熄屏唤醒 `0.30 g`、活动中再次摇 `0.40 g`、摇晃方向检测 `0.17 g`（释放 `0.08 g`）；带 latch 防止抖动重复触发。
+- IMU 阈值：熄屏唤醒 `0.30 g`、活动中再次摇 `0.30 g`、摇晃方向检测 `0.17 g`（释放 `0.08 g`）；带 latch 防止抖动重复触发。
 - 摇曳快路径由 core 0 helper 任务与主任务按行切分（默认 split 260 行）；可用设备 RPC `swaycfg <prio> <split> [gcap]` 调试。
 - 资源：`assets_src/` 是烘焙好的图集（`petals.dat`、`hero.dat`、`fx.dat`）与预渲染帧（`prerender_v11.bin`、`prerender_scatter_v11.bin`），构建时由引擎脚本嵌入；`assets_src/prepare_assets.py` 负责准备 Host 与设备端资源。
 - 真机自测（ESP-Mosaico，R6j 固件）：主流程约 14–18 ms/帧，摇曳约 39 ms，轻点约 52 ms，回黑约 34 ms；开机自检的 Init / Rest / Sway 全部通过。

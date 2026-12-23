@@ -11,11 +11,11 @@
 #define APP_TWO_PI 6.28318530717958647692f
 
 /* IMU gesture detector thresholds (g units, tuned for BMI270 ~50 Hz).
- * OFF wake uses a lighter gate than active shake #2: a gentle first move
- * wakes the flower, while an active shake needs a firmer whole-hand swing so
- * ordinary handling is not misread as scatter. */
+ * OFF wake and active shake #2 share the same 0.30 g entry gate; active
+ * shake still relies on the gesture timeline to only accept the
+ * post-land_deadline shake, so ordinary handling is filtered there. */
 #define APP_IMU_WAKE_ON 0.30f
-#define APP_IMU_SHAKE_ON 0.40f
+#define APP_IMU_SHAKE_ON 0.30f
 #define APP_IMU_SHAKE_OFF 0.17f
 #define APP_IMU_SWAY_ON 0.17f
 #define APP_IMU_SWAY_OFF 0.08f
@@ -270,7 +270,7 @@ bool app_game_imu_sample(app_game_handle_t handle, float ax, float ay, float az)
     if (handle->imu_shake_latched && mag < APP_IMU_SHAKE_OFF) handle->imu_shake_latched = false;
     if (handle->imu_sway_latched && dev < APP_IMU_SWAY_OFF) handle->imu_sway_latched = false;
 
-    /* OFF wake is single-sample and lighter than active shake #2; while
+    /* OFF wake and active shake #2 share the same entry gate; while
      * active, gesture_shake() only accepts the post-land_deadline shake. */
     const float shake_on =
         handle->active ? APP_IMU_SHAKE_ON : APP_IMU_WAKE_ON;
