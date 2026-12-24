@@ -11,13 +11,21 @@ static const app_sway_petal_t s_sway_petals[APP_ROSE33_SWAY_PETAL_COUNT] = {
 };
 
 const app_flower_data_t app_flower_crushed_ice_blue_rose_33 = {
+#if defined(ESP_PLATFORM)
+    .exit_petals = app_game_rose33_exit_petals_dev,
+#else
     .exit_petals = app_game_rose33_exit_petals,
+#endif
     .exit_petal_count = APP_ROSE33_EXIT_PETAL_COUNT,
     .land_petals = app_game_rose33_land_petals,
     .land_petal_count = APP_ROSE33_LAND_PETAL_COUNT,
     .drift_petals = app_game_rose33_drift_petals,
     .drift_petal_count = APP_ROSE33_DRIFT_PETAL_COUNT,
+#if defined(ESP_PLATFORM)
+    .exit_confetti = app_game_rose33_exit_confetti_dev,
+#else
     .exit_confetti = app_game_rose33_exit_confetti,
+#endif
     .exit_confetti_count = APP_ROSE33_EXIT_CONFETTI_COUNT,
     .land_confetti = app_game_rose33_land_confetti,
     .land_confetti_count = APP_ROSE33_LAND_CONFETTI_COUNT,
