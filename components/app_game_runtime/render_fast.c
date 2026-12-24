@@ -10077,12 +10077,19 @@ static bool rf_build_overlay_luts(render_ctx_t *ctx, struct render_fast *fast)
         }
     }
     /* Ambient (240x240 -> 480x480) is only drawn while baking rest/sway
-     * plates; its map is built with the other overlay maps and kept transient
-     * until those plates exist. */
+     * plates; its map is kept transient until those plates exist. On device
+     * its table/flags live in a cold PSRAM pack so early internal-SRAM space
+     * stays free for sheen, prerender and sway petal tables. */
     if (fast->ambient_w == 240 && fast->ambient_h == 240) {
+#if defined(ESP_PLATFORM)
+        if (!rf_state_map_build("ambient", &fast->ambient_map, fx, fast->ambient_x,
+                                fast->ambient_y, fast->ambient_w, fast->ambient_h,
+                                RF_OVERLAY_MAX_STATES, false, false, true, true)) {
+#else
         if (!rf_state_map_build("ambient", &fast->ambient_map, fx, fast->ambient_x,
                                 fast->ambient_y, fast->ambient_w, fast->ambient_h,
                                 RF_OVERLAY_MAX_STATES, false, false, false, false)) {
+#endif
             /* Optional acceleration: fall back to the generic fullscreen blit. */
             rf_state_map_free(&fast->ambient_map);
         }
@@ -12453,7 +12460,11 @@ bool render_fast_init_early(render_ctx_t *ctx)
     if (!fast) return false;
     fast->init_start_us = rf_now_us();
     fast->rest_ready = rf_build_overlay_luts(ctx, fast);
-    fast->init_early_ms = rf_since_us(fast->init_start_us) / 1000U;
+    const uint64_t sheen_t0 = rf_now_us();
+    rf_build_sheen_tables(fast, ctx);
+    fast->init_sheen_ms = rf_since_us(sheen_t0) / 1000U;
+    fast->init_total_ms = rf_since_us(fast->init_start_us) / 1000U;
+    fast->init_early_ms = fast->init_total_ms;
     return true;
 }
 
@@ -12462,9 +12473,6 @@ void render_fast_bake_late(render_ctx_t *ctx)
     struct render_fast *fast = ctx ? ctx->fast : NULL;
     if (!fast) return;
     rf_bake_plates_rest(ctx);
-    const uint64_t sheen_t0 = rf_now_us();
-    rf_build_sheen_tables(fast, ctx);
-    fast->init_sheen_ms = rf_since_us(sheen_t0) / 1000U;
     fast->init_total_ms = rf_since_us(fast->init_start_us) / 1000U;
 }
 #endif

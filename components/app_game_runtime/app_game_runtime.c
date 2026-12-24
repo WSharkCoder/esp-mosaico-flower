@@ -597,7 +597,6 @@ static void flower_device_heavy_init(host_state_t *state)
         state->heavy_init_failed = true;
         return;
     }
-    render_fast_prepare_sway_petals(&state->render, state->game);
     flower_device_assets_info_t assets;
     flower_device_prerender_info_t prerender;
     render_fast_diag_t fast_diag;
@@ -682,6 +681,7 @@ static int initialize(void *value, const char *asset_root)
         app_game_destroy(&state->game);
         return -1;
     }
+    render_fast_prepare_sway_petals(&state->render, state->game);
     state->heavy_init_pending = true;
     const uint64_t now_us = (uint64_t)esp_timer_get_time();
     const uint64_t early_init_us =

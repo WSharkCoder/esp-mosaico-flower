@@ -209,13 +209,17 @@ bool render_assets_init_early(render_ctx_t *ctx, const char *asset_root) {
     if (!render_assets_open_atlases(ctx)) {
         return false;
     }
-    /* Device early init builds the full runtime overlay LUT set (including the
-     * bake-only ambient map) so the internal-SRAM allocations happen before
-     * the first frame's engine activity; sheen/prerender init run late. */
+    /* Device early init builds every internal-SRAM table (overlay LUTs,
+     * sheen, prerender engine and later sway petal tables) before the first
+     * frame's engine activity so none of them spill into slow RTC RAM. */
     if (!render_fast_init_early(ctx)) {
         render_assets_shutdown(ctx);
         return false;
     }
+    /* Prerendered frame source is optional: on any failure the live renderer
+     * remains installed and exact. The show plate stays until the late bake,
+     * whose completion releases it once prerender readiness is confirmed. */
+    (void)flower_device_prerender_init();
     return true;
 }
 
