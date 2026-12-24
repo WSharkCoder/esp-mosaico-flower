@@ -209,16 +209,13 @@ bool render_assets_init_early(render_ctx_t *ctx, const char *asset_root) {
     if (!render_assets_open_atlases(ctx)) {
         return false;
     }
-    /* Device early init only allocates the internal-SRAM overlay/sheen tables
-     * so they are built before the first frame's engine activity. */
+    /* Device early init builds the full runtime overlay LUT set (including the
+     * bake-only ambient map) so the internal-SRAM allocations happen before
+     * the first frame's engine activity; sheen/prerender init run late. */
     if (!render_fast_init_early(ctx)) {
         render_assets_shutdown(ctx);
         return false;
     }
-    /* Prerendered frame source is optional: on any failure the live renderer
-     * remains installed and exact. The show plate is kept until the late bake,
-     * which releases it once prerender init is confirmed ready. */
-    (void)flower_device_prerender_init();
     return true;
 }
 
@@ -227,8 +224,9 @@ bool render_assets_bake_late(render_ctx_t *ctx) {
         return false;
     }
     render_fast_bake_late(ctx);
-    /* When ready, the prerecorded frame source makes the show plate
-     * redundant; otherwise the late-baked show plate stays for the fallback. */
+    /* Prerendered frame source is optional: on any failure the live renderer
+     * remains installed and exact. When ready, the prerecorded frames make
+     * the show plate redundant; otherwise the late-baked show plate stays. */
     if (flower_device_prerender_init()) {
         render_fast_release_show_plate(ctx);
     }
