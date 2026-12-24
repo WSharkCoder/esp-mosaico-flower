@@ -78,18 +78,7 @@ void render_assets_shutdown(render_ctx_t *ctx) {
     memset(ctx, 0, sizeof(*ctx));
 }
 
-bool render_assets_init(render_ctx_t *ctx, const char *asset_root) {
-    memset(ctx, 0, sizeof(*ctx));
-#if defined(RAYLIB_LITE_HOST_SIMULATION) && !defined(RAYLIB_LITE_GAME_NATIVE)
-    raylib_lite_host_assets_set_root(asset_root);
-#else
-    (void)asset_root; /* Native assets are registered by the Engine launcher. */
-#endif
-#if defined(ESP_PLATFORM)
-    if (!flower_device_assets_prepare()) {
-        return false;
-    }
-#endif
+static bool render_assets_open_atlases(render_ctx_t *ctx) {
     if (!atlas_open(&ctx->petals, "petals.dat") ||
         !load_petal_frames(&ctx->petals, ctx->petal_src)) {
         render_assets_shutdown(ctx);
@@ -166,6 +155,24 @@ bool render_assets_init(render_ctx_t *ctx, const char *asset_root) {
             return false;
         }
     }
+    return true;
+}
+
+bool render_assets_init(render_ctx_t *ctx, const char *asset_root) {
+    memset(ctx, 0, sizeof(*ctx));
+#if defined(RAYLIB_LITE_HOST_SIMULATION) && !defined(RAYLIB_LITE_GAME_NATIVE)
+    raylib_lite_host_assets_set_root(asset_root);
+#else
+    (void)asset_root; /* Native assets are registered by the Engine launcher. */
+#endif
+#if defined(ESP_PLATFORM)
+    if (!flower_device_assets_prepare()) {
+        return false;
+    }
+#endif
+    if (!render_assets_open_atlases(ctx)) {
+        return false;
+    }
 #if defined(RAYLIB_LITE_HOST_SIMULATION) && !defined(RAYLIB_LITE_GAME_NATIVE)
     /* Host late-rest consistency validation: allow the verification suite to
      * run the generic Engine renderer as the v11 equation reference. Device
@@ -191,3 +198,40 @@ bool render_assets_init(render_ctx_t *ctx, const char *asset_root) {
 #endif
     return true;
 }
+
+#if defined(ESP_PLATFORM)
+bool render_assets_init_early(render_ctx_t *ctx, const char *asset_root) {
+    (void)asset_root; /* Native assets are registered by the Engine launcher. */
+    memset(ctx, 0, sizeof(*ctx));
+    if (!flower_device_assets_prepare()) {
+        return false;
+    }
+    if (!render_assets_open_atlases(ctx)) {
+        return false;
+    }
+    /* Device early init only allocates the internal-SRAM overlay/sheen tables
+     * so they are built before the first frame's engine activity. */
+    if (!render_fast_init_early(ctx)) {
+        render_assets_shutdown(ctx);
+        return false;
+    }
+    /* Prerendered frame source is optional: on any failure the live renderer
+     * remains installed and exact. The show plate is kept until the late bake,
+     * which releases it once prerender init is confirmed ready. */
+    (void)flower_device_prerender_init();
+    return true;
+}
+
+bool render_assets_bake_late(render_ctx_t *ctx) {
+    if (!ctx || !ctx->fast) {
+        return false;
+    }
+    render_fast_bake_late(ctx);
+    /* When ready, the prerecorded frame source makes the show plate
+     * redundant; otherwise the late-baked show plate stays for the fallback. */
+    if (flower_device_prerender_init()) {
+        render_fast_release_show_plate(ctx);
+    }
+    return true;
+}
+#endif

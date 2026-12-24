@@ -101,6 +101,12 @@ typedef struct render_ctx {
 
 /* Atlas ownership (render_assets.c). */
 bool render_assets_init(render_ctx_t *ctx, const char *asset_root);
+#if defined(ESP_PLATFORM)
+/* Device split init: early opens atlases and builds internal-SRAM fast tables
+ * before the first frame; late bakes the PSRAM-only plates on first update. */
+bool render_assets_init_early(render_ctx_t *ctx, const char *asset_root);
+bool render_assets_bake_late(render_ctx_t *ctx);
+#endif
 void render_assets_shutdown(render_ctx_t *ctx);
 
 /* Frame composition (render_scene.c). */

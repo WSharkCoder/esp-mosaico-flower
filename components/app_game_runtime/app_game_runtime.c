@@ -47,7 +47,6 @@ typedef struct {
 #if defined(ESP_PLATFORM)
     bool heavy_init_pending;
     bool heavy_init_failed;
-    const char *asset_root;
     uint64_t boot_start_us;
 #endif
 } host_state_t;
@@ -586,16 +585,15 @@ static void flower_device_heavy_init(host_state_t *state)
         now_us >= state->boot_start_us ? now_us - state->boot_start_us : 0u;
     ESP_LOGI(FLOWER_PERF_LOG_TAG, "flower_boot early_ms=%lu",
              (unsigned long)((early_us + 500u) / 1000u));
-    if (!render_assets_init(&state->render, state->asset_root)) {
-        ESP_LOGE(FLOWER_PERF_LOG_TAG, "flower_boot heavy_init_failed=1");
-        state->heavy_init_failed = true;
-        return;
-    }
-    render_fast_prepare_sway_petals(&state->render, state->game);
 #ifdef FLOWER_BENCH_DEVICE
     flower_bench_init();
     flower_bench_set_probe_handler(flower_probe_bridge, state);
 #endif
+    if (!render_assets_bake_late(&state->render)) {
+        ESP_LOGE(FLOWER_PERF_LOG_TAG, "flower_boot heavy_init_failed=1");
+        state->heavy_init_failed = true;
+        return;
+    }
     flower_device_assets_info_t assets;
     flower_device_prerender_info_t prerender;
     render_fast_diag_t fast_diag;
@@ -676,8 +674,22 @@ static int initialize(void *value, const char *asset_root)
     InitWindow(GAME_WIDTH, GAME_HEIGHT, GAME_NAME);
     SetTargetFPS(GAME_TICK_HZ);
 #if defined(ESP_PLATFORM)
-    state->asset_root = asset_root;
+    if (!render_assets_init_early(&state->render, asset_root)) {
+        app_game_destroy(&state->game);
+        return -1;
+    }
+    render_fast_prepare_sway_petals(&state->render, state->game);
     state->heavy_init_pending = true;
+    const uint64_t now_us = (uint64_t)esp_timer_get_time();
+    const uint64_t early_init_us =
+        now_us >= state->boot_start_us ? now_us - state->boot_start_us : 0u;
+    ESP_LOGI(FLOWER_PERF_LOG_TAG,
+             "flower_boot early_init_ms=%lu free_internal=%lu "
+             "largest_internal=%lu free_spiram=%lu",
+             (unsigned long)((early_init_us + 500u) / 1000u),
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 #else
     if (!render_assets_init(&state->render, asset_root)) {
         app_game_destroy(&state->game);

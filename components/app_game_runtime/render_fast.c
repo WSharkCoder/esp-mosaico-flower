@@ -619,6 +619,8 @@ struct render_fast {
     uint8_t post_alloc_mode;
     uint8_t post_fail_stage;
 #if defined(ESP_PLATFORM)
+    uint64_t init_start_us;   /* split init: early init start timestamp */
+    uint32_t init_early_ms;   /* split init: overlay LUTs + sheen duration */
     ppa_client_handle_t ppa_srm;
     bool ppa_tried;
     bool ppa_ready;
@@ -9710,12 +9712,14 @@ static void rf_map_fail_log(const char *name, const char *stage, int w, int h,
 #if defined(ESP_PLATFORM)
     ESP_LOGE("flower",
              "flower_fast map_build_fail map=%s stage=%s w=%d h=%d max_states=%lu "
-             "wide=%d free_internal=%lu free_spiram=%lu largest_spiram=%lu",
+             "wide=%d free_internal=%lu free_spiram=%lu largest_spiram=%lu "
+             "largest_internal=%lu",
              name ? name : "?", stage, w, h, (unsigned long)max_states,
              wide ? 1 : 0,
              (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 #else
     (void)name; (void)stage; (void)w; (void)h; (void)max_states; (void)wide;
 #endif
@@ -12279,14 +12283,14 @@ static void rf_debug_memory(struct render_fast *fast)
 }
 #endif
 
-static void rf_bake_plates(render_ctx_t *ctx)
+static void rf_bake_plates_rest(render_ctx_t *ctx)
 {
     struct render_fast *fast = ctx->fast;
-    /* Build overlay state maps once so every plate bake can use the compact
-     * state-table passes; post is baked first while PSRAM is least
-     * fragmented, then sway-ready and rest (whose transient peaks were reduced
-     * to fit after post/sway), then show (smallest transient). */
-    fast->rest_ready = rf_build_overlay_luts(ctx, fast);
+    /* Post is baked first while PSRAM is least fragmented, then sway-ready
+     * and rest (whose transient peaks were reduced to fit after post/sway),
+     * then show (smallest transient). The overlay state maps must already
+     * exist (built in rf_bake_plates on Host or render_fast_init_early on
+     * device). */
     uint32_t fb = 0, lb = 0;
     uint64_t t0;
     rf_mem_snap(&fb, &lb);
@@ -12379,11 +12383,20 @@ static void rf_bake_plates(render_ctx_t *ctx)
 #endif
 }
 
-bool render_fast_init(render_ctx_t *ctx)
+static void rf_bake_plates(render_ctx_t *ctx)
 {
-    if (!ctx) return false;
+    struct render_fast *fast = ctx->fast;
+    /* Build overlay state maps once so every plate bake can use the compact
+     * state-table passes. */
+    fast->rest_ready = rf_build_overlay_luts(ctx, fast);
+    rf_bake_plates_rest(ctx);
+}
+
+static struct render_fast *rf_open_fast(render_ctx_t *ctx)
+{
+    if (!ctx) return NULL;
     struct render_fast *fast = calloc(1, sizeof(*fast));
-    if (!fast) return false;
+    if (!fast) return NULL;
     rf_hash_clear(fast);
     if (!rf_atlas_open(fast, 0, "petals.dat", ctx->petals.atlas.texture.id) ||
         !rf_atlas_open(fast, 1, "hero.dat", ctx->hero.atlas.texture.id) ||
@@ -12392,7 +12405,7 @@ bool render_fast_init(render_ctx_t *ctx)
             if (fast->atlases[i].valid) raylib_lite_asset_release(&fast->atlases[i].view);
         }
         free(fast);
-        return false;
+        return NULL;
     }
     for (int i = 0; i < RF_ATLAS_COUNT; ++i) {
         if (!fast->atlases[i].valid ||
@@ -12401,13 +12414,20 @@ bool render_fast_init(render_ctx_t *ctx)
                 if (fast->atlases[j].valid) raylib_lite_asset_release(&fast->atlases[j].view);
             }
             free(fast);
-            return false;
+            return NULL;
         }
     }
     /* The 480/552 hero sprites carry an all-opaque alpha plane; detect once. */
     rf_mark_opaque(fast, &ctx->hero_src[APP_RENDER_HERO_480]);
     rf_mark_opaque(fast, &ctx->hero_src[APP_RENDER_HERO_552]);
     ctx->fast = fast;
+    return fast;
+}
+
+bool render_fast_init(render_ctx_t *ctx)
+{
+    struct render_fast *fast = rf_open_fast(ctx);
+    if (!fast) return false;
     const uint64_t init_t0 = rf_now_us();
     rf_bake_plates(ctx);
     const uint64_t sheen_t0 = rf_now_us();
@@ -12424,3 +12444,26 @@ bool render_fast_init(render_ctx_t *ctx)
 #endif
     return true;
 }
+
+#if defined(ESP_PLATFORM)
+bool render_fast_init_early(render_ctx_t *ctx)
+{
+    struct render_fast *fast = rf_open_fast(ctx);
+    if (!fast) return false;
+    fast->init_start_us = rf_now_us();
+    fast->rest_ready = rf_build_overlay_luts(ctx, fast);
+    const uint64_t sheen_t0 = rf_now_us();
+    rf_build_sheen_tables(fast, ctx);
+    fast->init_sheen_ms = rf_since_us(sheen_t0) / 1000U;
+    fast->init_early_ms = rf_since_us(fast->init_start_us) / 1000U;
+    return true;
+}
+
+void render_fast_bake_late(render_ctx_t *ctx)
+{
+    struct render_fast *fast = ctx ? ctx->fast : NULL;
+    if (!fast) return;
+    rf_bake_plates_rest(ctx);
+    fast->init_total_ms = rf_since_us(fast->init_start_us) / 1000U;
+}
+#endif

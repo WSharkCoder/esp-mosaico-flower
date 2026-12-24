@@ -78,6 +78,13 @@ typedef struct {
 } render_fast_diag_t;
 
 bool render_fast_init(render_ctx_t *ctx);
+#if defined(ESP_PLATFORM)
+/* Device split init: build internal-SRAM overlay/sheen tables before the
+ * first frame, then bake PSRAM-only plates after first present on first
+ * update. Host keeps the single full render_fast_init path above. */
+bool render_fast_init_early(render_ctx_t *ctx);
+void render_fast_bake_late(render_ctx_t *ctx);
+#endif
 void render_fast_shutdown(render_ctx_t *ctx);
 void render_fast_get_diag(const render_ctx_t *ctx, render_fast_diag_t *out);
 void render_fast_begin_frame(render_ctx_t *ctx);
