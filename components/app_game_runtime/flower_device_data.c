@@ -7,10 +7,10 @@
  *   table   entry_count x { char name[32], u32 offset, u32 size,
  *                           u32 crc32, u32 reserved }
  *   0x1000  payloads aligned to 4 KiB
- * Diagnostic build: the partition is NOT mapped at boot; open_container()
- * validates the container through esp_partition_read(), so callers use the
- * read fallback until the bench `mapctl` command maps it at runtime through
- * flower_device_data_remap_len(). */
+ * The partition is mapped into the data address space once when opened and
+ * the map is kept until shutdown, so callers read payloads with normal cached
+ * loads instead of slow esp_partition_read() calls. If mapping fails, a
+ * warning is logged and the reader falls back to esp_partition_read(). */
 #include <string.h>
 #include "private/flower_device_data.h"
 #include "esp_log.h"
@@ -38,7 +38,6 @@ typedef struct __attribute__((packed)) {
 static const esp_partition_t *s_partition;
 static const uint8_t *s_map_base;
 static esp_partition_mmap_handle_t s_map_handle;
-static uint32_t s_map_len;
 static bool s_mapped;
 static flower_data_header_t s_header;
 static flower_data_entry_t s_entries[FLOWER_DATA_MAX_ENTRIES];
@@ -53,7 +52,6 @@ static void release_mapping(void)
     }
     s_map_base = NULL;
     s_map_handle = 0;
-    s_map_len = 0;
 }
 
 static esp_err_t read_raw(uint32_t offset, void *dst, size_t len)
@@ -62,10 +60,8 @@ static esp_err_t read_raw(uint32_t offset, void *dst, size_t len)
         if ((uint64_t)offset + (uint64_t)len > s_partition->size) {
             return ESP_ERR_INVALID_SIZE;
         }
-        if ((uint64_t)offset + (uint64_t)len <= s_map_len) {
-            memcpy(dst, s_map_base + offset, len);
-            return ESP_OK;
-        }
+        memcpy(dst, s_map_base + offset, len);
+        return ESP_OK;
     }
     return esp_partition_read(s_partition, offset, dst, len);
 }
@@ -84,15 +80,37 @@ static bool open_container(void)
                  FLOWER_DATA_PARTITION_LABEL);
         return false;
     }
-    /* Diagnostic build: do not map the partition at boot. Stay on the
-     * esp_partition_read() fallback until bench `mapctl` calls
-     * flower_device_data_remap_len() at runtime. */
-    s_mapped = false;
-    s_map_base = NULL;
-    s_map_handle = 0;
-    s_map_len = 0;
-    ESP_LOGI(FLOWER_DATA_LOG_TAG,
-             "flower_data opened unmapped (boot); use mapctl 1 to map");
+    /* Do NOT add ESP_PARTITION_MMAP_BLOCKS_WRITE here: without it the mapping
+     * is permanent and spi_flash_mmap releases the mmap lock immediately, so
+     * the mapping stays readable while flash writes/erases proceed. With
+     * BLOCKS_WRITE the lock is held until munmap, blocking every later flash
+     * write (OTA health, NVS) and deadlocking the main task. */
+    const void *map_base = NULL;
+    esp_partition_mmap_handle_t map_handle = 0;
+    esp_err_t map_err = esp_partition_mmap(
+        s_partition, 0, s_partition->size,
+        (esp_partition_mmap_flag_t)ESP_PARTITION_MMAP_DATA,
+        &map_base, &map_handle);
+    if (map_err == ESP_OK && map_base) {
+        s_map_base = (const uint8_t *)map_base;
+        s_map_handle = map_handle;
+        s_mapped = true;
+        ESP_LOGI(FLOWER_DATA_LOG_TAG, "flower_data mapped base=%p size=%lu",
+                 (void *)s_map_base, (unsigned long)s_partition->size);
+    } else {
+        if (map_err == ESP_OK) {
+            /* spi_flash_mmap can report success with a NULL pointer when the
+             * physical range was already mapped; release its handle and use
+             * the read fallback instead. */
+            if (map_handle) esp_partition_munmap(map_handle);
+            map_err = ESP_ERR_INVALID_STATE;
+        }
+        ESP_LOGW(FLOWER_DATA_LOG_TAG,
+                 "flower_data mmap failed err=%d; using read fallback",
+                 (int)map_err);
+        s_map_base = NULL;
+        s_mapped = false;
+    }
     if (read_raw(0, &s_header, sizeof(s_header)) != ESP_OK) {
         ESP_LOGE(FLOWER_DATA_LOG_TAG, "flower_data header read failed");
         release_mapping();
@@ -155,7 +173,6 @@ bool flower_device_data_ptr(const char *name, const void **data, uint32_t *size)
     for (uint32_t i = 0; i < s_header.entry_count; ++i) {
         if (strcmp(s_entries[i].name, name) == 0) {
             const flower_data_entry_t *entry = &s_entries[i];
-            if ((uint64_t)entry->offset + entry->size > s_map_len) return false;
             /* s_map_base is the partition start returned by the offset-0 mmap;
              * add entry->offset exactly once. */
             *data = s_map_base + entry->offset;
@@ -163,54 +180,6 @@ bool flower_device_data_ptr(const char *name, const void **data, uint32_t *size)
             return true;
         }
     }
-    return false;
-}
-
-bool flower_device_data_unmap(void)
-{
-    if (!s_mapped) return true;
-    esp_partition_munmap(s_map_handle);
-    s_mapped = false;
-    s_map_base = NULL;
-    s_map_handle = 0;
-    s_map_len = 0;
-    ESP_LOGI(FLOWER_DATA_LOG_TAG, "flower_data unmapped");
-    return true;
-}
-
-bool flower_device_data_remap_len(uint32_t len)
-{
-    if (s_mapped) return true;
-    if (!s_partition) {
-        ESP_LOGE(FLOWER_DATA_LOG_TAG, "flower_data remap failed err=%d",
-                 (int)ESP_ERR_INVALID_STATE);
-        return false;
-    }
-    const uint32_t part_size = s_partition->size;
-    if (len == 0u || len > part_size) len = part_size;
-    len = (len + 0xFFFFu) & ~0xFFFFu;
-    if (len > part_size) len = part_size;
-    const void *map_base = NULL;
-    esp_partition_mmap_handle_t map_handle = 0;
-    esp_err_t map_err = esp_partition_mmap(
-        s_partition, 0, len,
-        (esp_partition_mmap_flag_t)ESP_PARTITION_MMAP_DATA,
-        &map_base, &map_handle);
-    if (map_err == ESP_OK && map_base) {
-        s_map_base = (const uint8_t *)map_base;
-        s_map_handle = map_handle;
-        s_map_len = len;
-        s_mapped = true;
-        ESP_LOGI(FLOWER_DATA_LOG_TAG, "flower_data remapped base=%p size=%lu",
-                 (void *)s_map_base, (unsigned long)s_map_len);
-        return true;
-    }
-    if (map_err == ESP_OK) {
-        if (map_handle) esp_partition_munmap(map_handle);
-        map_err = ESP_ERR_INVALID_STATE;
-    }
-    ESP_LOGE(FLOWER_DATA_LOG_TAG, "flower_data remap failed err=%d",
-             (int)map_err);
     return false;
 }
 

@@ -27,25 +27,15 @@ extern "C" {
 bool flower_device_data_lookup(const char *name, uint32_t *offset, uint32_t *size);
 
 /* Return the memory-mapped pointer and size of the named entry. The pointer is
- * valid until flower_device_data_unmap() or flower_device_data_shutdown().
- * Returns false when the entry is missing or lies outside the current
- * partition mapping (callers then use flower_device_data_read). */
+ * valid until flower_device_data_shutdown(). Returns false when the entry is
+ * missing or the partition is not mapped (callers then use
+ * flower_device_data_read). */
 bool flower_device_data_ptr(const char *name, const void **data, uint32_t *size);
 
 /* Read len bytes starting at rel_offset within the named entry. Uses the
  * mapping when available and falls back to esp_partition_read otherwise. */
 bool flower_device_data_read(const char *name, uint32_t rel_offset, void *dst,
                              size_t len);
-
-/* Release the partition mapping while keeping the partition handle and the
- * container header/entry table valid for read fallback. Returns true when no
- * mapping remains (including when it was already unmapped). */
-bool flower_device_data_unmap(void);
-
-/* Re-map the partition from offset 0 with len bytes (0 or > partition size
- * maps the whole partition), rounded up to 64 KiB and capped to the partition
- * size. Keeps the existing mapping if one is active. */
-bool flower_device_data_remap_len(uint32_t len);
 
 /* Release the partition mapping and reset cached container state. */
 void flower_device_data_shutdown(void);

@@ -82,12 +82,6 @@ typedef enum {
     PR_INPUT_PSRAM_COPY,
 } pr_input_mode_t;
 
-typedef enum {
-    PR_INPUT_OVERRIDE_AUTO = 0,
-    PR_INPUT_OVERRIDE_FLASH_DIRECT = 1,
-    PR_INPUT_OVERRIDE_PSRAM_COPY = 2,
-} pr_input_override_t;
-
 static pr_segment_t s_show;
 static pr_segment_t s_scatter;
 static jpeg_decoder_handle_t s_engine;
@@ -99,7 +93,6 @@ static uint32_t s_max_frame;
 static bool s_ready;
 static bool s_force_scratch;
 static pr_input_mode_t s_input_mode;
-static int s_input_override;
 static bool s_warned_flash_input;
 static bool s_warned_scratch;
 static bool s_warned_input_alloc;
@@ -284,14 +277,10 @@ static bool flower_device_prerender_cb(void *user, uint32_t frame_index, uint16_
      * working strategy so later frames skip the failed attempt. */
     const uint8_t *bits = NULL;
     bool input_is_copy = false;
-    const bool force_copy =
-        s_input_override == PR_INPUT_OVERRIDE_PSRAM_COPY ||
-        (s_input_override == PR_INPUT_OVERRIDE_AUTO &&
-         s_input_mode == PR_INPUT_PSRAM_COPY);
     if (!mapped_bits) {
         bits = s_in;
         input_is_copy = true;
-    } else if (force_copy) {
+    } else if (s_input_mode == PR_INPUT_PSRAM_COPY) {
         if (!copy_mapped_input(mapped_bits, size)) return false;
         bits = s_in;
         input_is_copy = true;
@@ -383,18 +372,15 @@ static bool open_segment(const char *name, uint32_t expected_frames, pr_segment_
     uint32_t mapped_size = 0;
     if (flower_device_data_ptr(name, &mapped, &mapped_size) && mapped &&
         mapped_size == entry_size) {
-        /* Copy the header/offset/size table out of the partition map so it
-         * stays valid across a later unmap; map_base is only used for the
-         * per-frame JPEG bits. */
-        memcpy(seg->table_copy, mapped, PRERENDER_HEADER_SIZE);
+        /* Read the header/offset/size table straight from the partition map. */
         seg->map_base = (const uint8_t *)mapped;
+        seg->table = seg->map_base;
     } else if (!flower_device_data_read(name, 0, seg->table_copy, PRERENDER_HEADER_SIZE)) {
         fallback_log_warn("header", (int)ESP_FAIL);
         memset(seg, 0, sizeof(*seg));
         seg->table = seg->table_copy;
         return false;
     }
-    seg->table = seg->table_copy;
     pr_header_t header;
     memcpy(&header, seg->table, sizeof(header));
     const uint32_t offsets_off = PRERENDER_OFFSETS_OFFSET;
@@ -523,40 +509,4 @@ void flower_device_prerender_get_info(flower_device_prerender_info_t *out)
 {
     if (!out) return;
     *out = s_info;
-}
-
-void flower_device_prerender_set_input_override(int mode)
-{
-    if (mode < PR_INPUT_OVERRIDE_AUTO || mode > PR_INPUT_OVERRIDE_PSRAM_COPY) {
-        return;
-    }
-    s_input_override = mode;
-    s_input_mode = PR_INPUT_UNKNOWN;
-    s_warned_flash_input = false;
-}
-
-void flower_device_prerender_prepare_unmap(void)
-{
-    /* The frame offset tables live in table_copy; only the per-frame JPEG
-     * mapping pointers need clearing before the partition is unmapped. */
-    s_show.map_base = NULL;
-    s_scatter.map_base = NULL;
-}
-
-void flower_device_prerender_rebind_mapping(void)
-{
-    pr_segment_t *segments[2] = {&s_show, &s_scatter};
-    for (int i = 0; i < 2; ++i) {
-        pr_segment_t *seg = segments[i];
-        seg->map_base = NULL;
-        if (!seg->open || !seg->asset_name) continue;
-        const void *mapped = NULL;
-        uint32_t mapped_size = 0;
-        if (flower_device_data_ptr(seg->asset_name, &mapped, &mapped_size) &&
-            mapped && mapped_size == seg->entry_size) {
-            seg->map_base = (const uint8_t *)mapped;
-        }
-    }
-    ESP_LOGI(PRERENDER_LOG_TAG, "flower_prerender rebind show=%d scatter=%d",
-             s_show.map_base ? 1 : 0, s_scatter.map_base ? 1 : 0);
 }

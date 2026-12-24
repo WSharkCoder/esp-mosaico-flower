@@ -16,8 +16,6 @@
 #include "private/flower_perf.h"
 
 #if defined(ESP_PLATFORM)
-#include "private/flower_device_data.h"
-#include "private/flower_device_prerender.h"
 /* Defined in render_fast.c (device-only runtime sway helper tuning). */
 void render_fast_sway_helper_config(int prio, int split, int gcap);
 #endif
@@ -51,8 +49,6 @@ enum {
     BENCH_CMD_IMU,
 #if defined(ESP_PLATFORM)
     BENCH_CMD_SWAYCFG,
-    BENCH_CMD_PRINPUT,
-    BENCH_CMD_MAPCTL,
 #endif
 };
 
@@ -293,41 +289,8 @@ static esp_err_t bench_rpc(const esp_iris_rpc_request_t *request,
                 ok = bench_enqueue_ex2(BENCH_CMD_SWAYCFG, prio, split, gcap, 0u);
             }
         }
-    } else if (bench_span_eq(cmd, cmd_len, "prinput")) {
-        int32_t mode = 0;
-        const uint8_t *q = arg;
-        const uint8_t *end = arg + arg_len;
-        if (arg_len && bench_parse_i32_token(&q, end, &mode)) {
-            while (q < end && (*q == ' ' || *q == '\t')) ++q;
-            if (q == end && mode >= 0 && mode <= 2) {
-                ok = bench_enqueue(BENCH_CMD_PRINPUT, mode);
-            }
-        }
-    } else if (bench_span_eq(cmd, cmd_len, "mapctl")) {
-        int32_t action = -1;
-        const uint8_t *q = arg;
-        const uint8_t *end = arg + arg_len;
-        if (arg_len && bench_parse_i32_token(&q, end, &action) &&
-            action >= 0 && action <= 2) {
-            while (q < end && (*q == ' ' || *q == '\t')) ++q;
-            bool args_ok = true;
-            int32_t kib = 0;
-            if (action == 2) {
-                if (q < end && bench_parse_i32_token(&q, end, &kib)) {
-                    while (q < end && (*q == ' ' || *q == '\t')) ++q;
-                    args_ok = q == end && kib >= 64 && kib <= 600000;
-                } else {
-                    args_ok = false;
-                }
-            } else {
-                args_ok = q == end;
-            }
-            if (args_ok) {
-                ok = bench_enqueue_ex2(BENCH_CMD_MAPCTL, action, kib, 0, 0u);
-            }
-        }
-    }
 #endif
+    }
     if (!ok) return ESP_ERR_INVALID_ARG;
     response[0] = 'o';
     response[1] = 'k';
@@ -509,29 +472,6 @@ bool flower_bench_step(app_game_handle_t game)
         case BENCH_CMD_SWAYCFG:
             render_fast_sway_helper_config(cmd.arg, cmd.arg2, cmd.arg3);
             break;
-        case BENCH_CMD_PRINPUT:
-            flower_device_prerender_set_input_override(cmd.arg);
-            ESP_LOGI(TAG, "flower_bench prinput mode=%d", (int)cmd.arg);
-            break;
-        case BENCH_CMD_MAPCTL: {
-            const int32_t action = cmd.arg;
-            bool ok = false;
-            if (action == 0) {
-                flower_device_prerender_prepare_unmap();
-                ok = flower_device_data_unmap();
-                ESP_LOGI(TAG, "flower_bench mapctl action=0 ok=%d", ok ? 1 : 0);
-            } else if (action == 1) {
-                ok = flower_device_data_remap_len(0);
-                flower_device_prerender_rebind_mapping();
-                ESP_LOGI(TAG, "flower_bench mapctl action=1 ok=%d", ok ? 1 : 0);
-            } else if (action == 2) {
-                ok = flower_device_data_remap_len((uint32_t)cmd.arg2 * 1024u);
-                flower_device_prerender_rebind_mapping();
-                ESP_LOGI(TAG, "flower_bench mapctl action=2 kib=%d ok=%d",
-                         (int)cmd.arg2, ok ? 1 : 0);
-            }
-            break;
-        }
 #endif
         default:
             break;
