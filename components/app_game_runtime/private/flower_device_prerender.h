@@ -21,6 +21,9 @@ typedef struct {
 bool flower_device_prerender_init(void);
 void flower_device_prerender_shutdown(void);
 void flower_device_prerender_get_info(flower_device_prerender_info_t *out);
+/* Diagnostic override: 0=auto (default), 1=force mapped flash direct,
+ * 2=force PSRAM copy before decode. Resets the remembered input mode. */
+void flower_device_prerender_set_input_override(int mode);
 
 #ifdef __cplusplus
 }

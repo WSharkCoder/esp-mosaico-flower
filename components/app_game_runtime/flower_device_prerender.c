@@ -82,6 +82,12 @@ typedef enum {
     PR_INPUT_PSRAM_COPY,
 } pr_input_mode_t;
 
+typedef enum {
+    PR_INPUT_OVERRIDE_AUTO = 0,
+    PR_INPUT_OVERRIDE_FLASH_DIRECT = 1,
+    PR_INPUT_OVERRIDE_PSRAM_COPY = 2,
+} pr_input_override_t;
+
 static pr_segment_t s_show;
 static pr_segment_t s_scatter;
 static jpeg_decoder_handle_t s_engine;
@@ -93,6 +99,7 @@ static uint32_t s_max_frame;
 static bool s_ready;
 static bool s_force_scratch;
 static pr_input_mode_t s_input_mode;
+static int s_input_override;
 static bool s_warned_flash_input;
 static bool s_warned_scratch;
 static bool s_warned_input_alloc;
@@ -277,10 +284,14 @@ static bool flower_device_prerender_cb(void *user, uint32_t frame_index, uint16_
      * working strategy so later frames skip the failed attempt. */
     const uint8_t *bits = NULL;
     bool input_is_copy = false;
+    const bool force_copy =
+        s_input_override == PR_INPUT_OVERRIDE_PSRAM_COPY ||
+        (s_input_override == PR_INPUT_OVERRIDE_AUTO &&
+         s_input_mode == PR_INPUT_PSRAM_COPY);
     if (!mapped_bits) {
         bits = s_in;
         input_is_copy = true;
-    } else if (s_input_mode == PR_INPUT_PSRAM_COPY) {
+    } else if (force_copy) {
         if (!copy_mapped_input(mapped_bits, size)) return false;
         bits = s_in;
         input_is_copy = true;
@@ -509,4 +520,14 @@ void flower_device_prerender_get_info(flower_device_prerender_info_t *out)
 {
     if (!out) return;
     *out = s_info;
+}
+
+void flower_device_prerender_set_input_override(int mode)
+{
+    if (mode < PR_INPUT_OVERRIDE_AUTO || mode > PR_INPUT_OVERRIDE_PSRAM_COPY) {
+        return;
+    }
+    s_input_override = mode;
+    s_input_mode = PR_INPUT_UNKNOWN;
+    s_warned_flash_input = false;
 }

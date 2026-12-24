@@ -43,6 +43,7 @@ static flower_data_header_t s_header;
 static flower_data_entry_t s_entries[FLOWER_DATA_MAX_ENTRIES];
 static bool s_ready;
 static bool s_attempted;
+static bool s_mapped_logged;
 
 static void release_mapping(void)
 {
@@ -95,6 +96,11 @@ static bool open_container(void)
         s_map_base = (const uint8_t *)map_base;
         s_map_handle = map_handle;
         s_mapped = true;
+        if (!s_mapped_logged) {
+            s_mapped_logged = true;
+            ESP_LOGI(FLOWER_DATA_LOG_TAG, "flower_data mapped base=%p size=%lu",
+                     (void *)s_map_base, (unsigned long)s_partition->size);
+        }
     } else {
         if (map_err == ESP_OK) {
             /* spi_flash_mmap can report success with a NULL pointer when the

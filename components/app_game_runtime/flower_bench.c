@@ -16,6 +16,7 @@
 #include "private/flower_perf.h"
 
 #if defined(ESP_PLATFORM)
+#include "private/flower_device_prerender.h"
 /* Defined in render_fast.c (device-only runtime sway helper tuning). */
 void render_fast_sway_helper_config(int prio, int split, int gcap);
 #endif
@@ -49,6 +50,7 @@ enum {
     BENCH_CMD_IMU,
 #if defined(ESP_PLATFORM)
     BENCH_CMD_SWAYCFG,
+    BENCH_CMD_PRINPUT,
 #endif
 };
 
@@ -289,8 +291,18 @@ static esp_err_t bench_rpc(const esp_iris_rpc_request_t *request,
                 ok = bench_enqueue_ex2(BENCH_CMD_SWAYCFG, prio, split, gcap, 0u);
             }
         }
-#endif
+    } else if (bench_span_eq(cmd, cmd_len, "prinput")) {
+        int32_t mode = 0;
+        const uint8_t *q = arg;
+        const uint8_t *end = arg + arg_len;
+        if (arg_len && bench_parse_i32_token(&q, end, &mode)) {
+            while (q < end && (*q == ' ' || *q == '\t')) ++q;
+            if (q == end && mode >= 0 && mode <= 2) {
+                ok = bench_enqueue(BENCH_CMD_PRINPUT, mode);
+            }
+        }
     }
+#endif
     if (!ok) return ESP_ERR_INVALID_ARG;
     response[0] = 'o';
     response[1] = 'k';
@@ -471,6 +483,10 @@ bool flower_bench_step(app_game_handle_t game)
 #if defined(ESP_PLATFORM)
         case BENCH_CMD_SWAYCFG:
             render_fast_sway_helper_config(cmd.arg, cmd.arg2, cmd.arg3);
+            break;
+        case BENCH_CMD_PRINPUT:
+            flower_device_prerender_set_input_override(cmd.arg);
+            ESP_LOGI(TAG, "flower_bench prinput mode=%d", (int)cmd.arg);
             break;
 #endif
         default:
