@@ -173,6 +173,9 @@ bool render_assets_init(render_ctx_t *ctx, const char *asset_root) {
         return true;
     }
 #endif
+    /* Device builds always install the fast renderer here; the slow
+     * render_scene fallback is Host-verified only because device atlases crop
+     * frames that only render_scene references. */
     if (!render_fast_init(ctx)) {
         render_assets_shutdown(ctx);
         return false;

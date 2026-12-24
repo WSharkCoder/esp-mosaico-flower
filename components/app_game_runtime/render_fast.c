@@ -208,11 +208,13 @@ typedef struct {
     uint16_t next;
 } rf_delta_t;
 
-/* Baked early-rest tick override: glint-applied base and final pixels at that
- * tick's ambient level, sorted by idx. The glinted base feeds the live sheen
- * pass; the final replaces settled output for non-sheen pixels. Runs compress
- * the consecutive screen-index spans; values pack mid (low 16) and final
- * (high 16) as one word per entry. */
+/* Baked early-rest tick override: glint-applied base (mid) and final pixels at
+ * that tick's ambient level, sorted by idx. The glinted base feeds the live
+ * sheen pass; the final replaces settled output for non-sheen pixels. Runs
+ * compress the consecutive screen-index spans. Values are stored compactly:
+ * `mid` holds one RGB565 word per entry, `final_bits` marks entries whose
+ * final word differs from mid, and `final_diff` packs only those differing
+ * final words (~60% of entries have final == mid on the v11 timeline). */
 typedef struct {
     uint32_t idx;
     uint16_t count;
@@ -225,7 +227,10 @@ typedef struct {
     int level;
     rf_tick_run_t *runs;
     uint32_t run_count;
-    uint32_t *vals;
+    uint16_t *mid;        /* per entry: glint-applied base pixel */
+    uint16_t *final_diff; /* packed final words where final != mid */
+    uint32_t *final_bits; /* bitset: 1 => final word differs from mid */
+    uint32_t final_diff_count;
     uint32_t count;
 } rf_rest_tick_t;
 
@@ -1593,12 +1598,31 @@ static int rf_prim_slot_lookup(const struct render_fast *fast, uint32_t idx)
 
 static inline uint16_t rf_tick_mid_at(const rf_rest_tick_t *tick, uint32_t entry)
 {
-    return (uint16_t)(tick->vals[entry] & 0xFFFFu);
+    return tick->mid[entry];
 }
 
+static inline bool rf_tick_final_differs(const rf_rest_tick_t *tick, uint32_t entry)
+{
+    return ((tick->final_bits[entry >> 5] >> (entry & 31u)) & 1u) != 0u;
+}
+
+/* Random-access final lookup (cold paths/debug). Hot tick fills walk the
+ * bitset sequentially instead of ranking from the start each time. */
 static inline uint16_t rf_tick_final_at(const rf_rest_tick_t *tick, uint32_t entry)
 {
-    return (uint16_t)(tick->vals[entry] >> 16);
+    const uint16_t mid = tick->mid[entry];
+    if (!rf_tick_final_differs(tick, entry)) return mid;
+    const uint32_t word = entry >> 5;
+    uint32_t rank = 0;
+    for (uint32_t w = 0; w < word; ++w) {
+        rank += (uint32_t)__builtin_popcount(tick->final_bits[w]);
+    }
+    const uint32_t bit = entry & 31u;
+    if (bit) {
+        rank += (uint32_t)__builtin_popcount(
+            tick->final_bits[word] & ((1u << bit) - 1u));
+    }
+    return tick->final_diff[rank];
 }
 
 static uint32_t rf_tick_delta_lookup(const rf_rest_tick_t *tick, uint32_t idx)
@@ -4833,11 +4857,16 @@ bool render_fast_copy_rest_plate(render_ctx_t *ctx, int index, int tick_rel,
     if (tick) {
         t0 = rf_now_us();
         uint16_t *target = fast->target;
+        uint32_t entry = 0, rank = 0;
         for (uint32_t ri = 0; ri < tick->run_count; ++ri) {
             const rf_tick_run_t *r = &tick->runs[ri];
             uint16_t *dst = target + r->idx;
-            for (uint32_t k = 0; k < r->count; ++k) {
-                dst[k] = rf_tick_final_at(tick, (uint32_t)r->off + k);
+            for (uint32_t k = 0; k < r->count; ++k, ++entry) {
+                if (rf_tick_final_differs(tick, entry)) {
+                    dst[k] = tick->final_diff[rank++];
+                } else {
+                    dst[k] = tick->mid[entry];
+                }
             }
         }
         fast->stats.tick_us += rf_since_us(t0);
@@ -5185,12 +5214,12 @@ static void rf_fast_seg_tick(uint16_t *trow, const uint8_t *vrow, int x0, int x1
                              int mask, const rf_fast_layer_t *la,
                              const rf_fast_layer_t *lb, const uint8_t *sa0,
                              const uint8_t *sb0, const uint16_t *vtab,
-                             const uint32_t *vals0)
+                             const uint16_t *vals0)
 {
     if (x0 >= x1) return;
     int x = x0;
     if (x & 1) {
-        uint16_t v = (uint16_t)(vals0[0] & 0xFFFFu);
+        uint16_t v = vals0[0];
         v = rf_fast_apply_px_mask(v, mask, la, lb, sa0, sb0);
         v = rf_fast_vig_px(v, vrow, x, vtab);
         trow[x] = v;
@@ -5202,12 +5231,12 @@ static void rf_fast_seg_tick(uint16_t *trow, const uint8_t *vrow, int x0, int x1
         const uint8_t *sa = sa0 + (x - x0);
         const uint8_t *sb = sb0 + (x - x0);
         const uint8_t *vp = vrow + (x >> 1);
-        const uint32_t *tv = vals0 + (x - x0);
+        const uint16_t *tv = vals0 + (x - x0);
         if (mask == 1) {
             const uint8_t *tabA = la->tab;
             for (int i = 0; i < pairs; ++i) {
-                const uint32_t d0 = tv[0] & 0xFFFFu;
-                const uint32_t d1 = tv[1] & 0xFFFFu;
+                const uint32_t d0 = tv[0];
+                const uint32_t d1 = tv[1];
                 uint32_t d = d0 | (d1 << 16);
                 d = rf_fast_layer_pair(d, tabA, sa);
                 d = rf_fast_vig_pair(d, *vp, vtab);
@@ -5220,8 +5249,8 @@ static void rf_fast_seg_tick(uint16_t *trow, const uint8_t *vrow, int x0, int x1
         } else if (mask == 2) {
             const uint8_t *tabB = lb->tab;
             for (int i = 0; i < pairs; ++i) {
-                const uint32_t d0 = tv[0] & 0xFFFFu;
-                const uint32_t d1 = tv[1] & 0xFFFFu;
+                const uint32_t d0 = tv[0];
+                const uint32_t d1 = tv[1];
                 uint32_t d = d0 | (d1 << 16);
                 d = rf_fast_layer_pair(d, tabB, sb);
                 d = rf_fast_vig_pair(d, *vp, vtab);
@@ -5235,8 +5264,8 @@ static void rf_fast_seg_tick(uint16_t *trow, const uint8_t *vrow, int x0, int x1
             const uint8_t *tabA = la->tab;
             const uint8_t *tabB = lb->tab;
             for (int i = 0; i < pairs; ++i) {
-                const uint32_t d0 = tv[0] & 0xFFFFu;
-                const uint32_t d1 = tv[1] & 0xFFFFu;
+                const uint32_t d0 = tv[0];
+                const uint32_t d1 = tv[1];
                 uint32_t d = d0 | (d1 << 16);
                 d = rf_fast_layer_pair(d, tabA, sa);
                 d = rf_fast_layer_pair(d, tabB, sb);
@@ -5253,7 +5282,7 @@ static void rf_fast_seg_tick(uint16_t *trow, const uint8_t *vrow, int x0, int x1
     }
     if (x < x1) {
         const int dx = x - x0;
-        uint16_t v = (uint16_t)(vals0[dx] & 0xFFFFu);
+        uint16_t v = vals0[dx];
         v = rf_fast_apply_px_mask(v, mask, la, lb, sa0 + dx, sb0 + dx);
         v = rf_fast_vig_px(v, vrow, x, vtab);
         trow[x] = v;
@@ -5402,7 +5431,7 @@ static void rf_fast_emit_segment(rf_fast_merge_t *m, int y, int x0, int x1,
             if (m->tick_end < row_base + (uint32_t)x1) {
                 stop = (int)(m->tick_end - row_base);
             }
-            const uint32_t *vals = tick->vals + (size_t)m->tick_off +
+            const uint16_t *vals = tick->mid + (size_t)m->tick_off +
                                    (size_t)(idx - m->tick_start);
             rf_fast_seg_tick(trow, vrow, x, stop, mask, m->la, m->lb, sa, sb,
                              vtab, vals);
@@ -8475,7 +8504,8 @@ bool render_fast_probe_rest_merge_v2(render_ctx_t *ctx, uint16_t *target, int mo
     } else {
         for (int i = 0; i < fast->rest_tick_count; ++i) {
             const rf_rest_tick_t *t = &fast->rest_ticks[i];
-            if (!t->valid || !t->runs || !t->run_count || !t->vals || !t->count) {
+            if (!t->valid || !t->runs || !t->run_count || !t->mid ||
+                !t->final_bits || !t->count) {
                 continue;
             }
             if (!tick || t->count > tick->count) tick = t;
@@ -9450,9 +9480,18 @@ static void rf_rest_free(struct render_fast *fast)
     fast->rest_back_idx_bake = NULL;
     for (int i = 0; i < RF_REST_EARLY_TICKS; ++i) {
         if (fast->rest_ticks[i].runs) rf_psram_free(fast->rest_ticks[i].runs);
-        if (fast->rest_ticks[i].vals) rf_psram_free(fast->rest_ticks[i].vals);
+        if (fast->rest_ticks[i].mid) rf_psram_free(fast->rest_ticks[i].mid);
+        if (fast->rest_ticks[i].final_diff) {
+            rf_psram_free(fast->rest_ticks[i].final_diff);
+        }
+        if (fast->rest_ticks[i].final_bits) {
+            rf_psram_free(fast->rest_ticks[i].final_bits);
+        }
         fast->rest_ticks[i].runs = NULL;
-        fast->rest_ticks[i].vals = NULL;
+        fast->rest_ticks[i].mid = NULL;
+        fast->rest_ticks[i].final_diff = NULL;
+        fast->rest_ticks[i].final_bits = NULL;
+        fast->rest_ticks[i].final_diff_count = 0;
         fast->rest_ticks[i].run_count = 0;
         fast->rest_ticks[i].count = 0;
         fast->rest_ticks[i].used = false;
@@ -11329,13 +11368,14 @@ static void rf_bake_rest_plates(render_ctx_t *ctx)
             const uint16_t *tick_final = work_aux;
             const uint16_t *settled_mid = mid_cur;
             const uint16_t *settled_final = final_cur;
-            uint32_t cnt = 0, nruns = 0;
+            uint32_t cnt = 0, nruns = 0, ndiff = 0;
             for (int i = 0; i < RF_PLATE_PIXELS; ++i) {
                 if (tick_mid[i] != settled_mid[i] || tick_final[i] != settled_final[i]) {
                     if (cnt == 0 || tick_mid[i - 1] == settled_mid[i - 1] ||
                         tick_final[i - 1] == settled_final[i - 1]) {
                         nruns++;
                     }
+                    if (tick_final[i] != tick_mid[i]) ndiff++;
                     cnt++;
                 }
             }
@@ -11346,21 +11386,30 @@ static void rf_bake_rest_plates(render_ctx_t *ctx)
                 break;
             }
             if (cnt) {
+                const uint32_t words = (cnt + 31u) >> 5;
                 size_t bytes = (size_t)nruns * sizeof(rf_tick_run_t) +
-                               (size_t)cnt * sizeof(uint32_t);
+                               (size_t)cnt * sizeof(uint16_t) +
+                               (size_t)ndiff * sizeof(uint16_t) +
+                               (size_t)words * sizeof(uint32_t);
                 if (bytes > early_budget) {
                     ok = false;
                     break;
                 }
                 rf_tick_run_t *runs = rf_psram_alloc((size_t)nruns * sizeof(rf_tick_run_t));
-                uint32_t *vals = rf_psram_alloc((size_t)cnt * sizeof(uint32_t));
-                if (!runs || !vals) {
+                uint16_t *mid = rf_psram_alloc((size_t)cnt * sizeof(uint16_t));
+                uint16_t *final_diff = ndiff
+                    ? rf_psram_alloc((size_t)ndiff * sizeof(uint16_t)) : NULL;
+                uint32_t *final_bits = rf_psram_alloc((size_t)words * sizeof(uint32_t));
+                if (!runs || !mid || (ndiff && !final_diff) || !final_bits) {
                     if (runs) rf_psram_free(runs);
-                    if (vals) rf_psram_free(vals);
+                    if (mid) rf_psram_free(mid);
+                    if (final_diff) rf_psram_free(final_diff);
+                    if (final_bits) rf_psram_free(final_bits);
                     ok = false;
                     break;
                 }
-                uint32_t k = 0, ri = 0;
+                memset(final_bits, 0, (size_t)words * sizeof(uint32_t));
+                uint32_t k = 0, ri = 0, di = 0;
                 for (int i = 0; i < RF_PLATE_PIXELS; ++i) {
                     if (tick_mid[i] != settled_mid[i] || tick_final[i] != settled_final[i]) {
                         if (ri == 0 || runs[ri - 1u].idx + runs[ri - 1u].count != (uint32_t)i) {
@@ -11370,19 +11419,30 @@ static void rf_bake_rest_plates(render_ctx_t *ctx)
                             ri++;
                         }
                         runs[ri - 1u].count++;
-                        vals[k++] = (uint32_t)tick_mid[i] | ((uint32_t)tick_final[i] << 16);
+                        mid[k] = tick_mid[i];
+                        if (tick_final[i] != tick_mid[i]) {
+                            final_bits[k >> 5] |= 1u << (k & 31u);
+                            final_diff[di++] = tick_final[i];
+                        }
+                        k++;
                     }
                 }
                 fast->rest_ticks[rel].runs = runs;
                 fast->rest_ticks[rel].run_count = ri;
-                fast->rest_ticks[rel].vals = vals;
+                fast->rest_ticks[rel].mid = mid;
+                fast->rest_ticks[rel].final_diff = final_diff;
+                fast->rest_ticks[rel].final_bits = final_bits;
+                fast->rest_ticks[rel].final_diff_count = di;
                 fast->rest_ticks[rel].count = cnt;
                 fast->rest_ticks[rel].used = true;
                 early_budget -= bytes;
             } else {
                 fast->rest_ticks[rel].runs = NULL;
                 fast->rest_ticks[rel].run_count = 0;
-                fast->rest_ticks[rel].vals = NULL;
+                fast->rest_ticks[rel].mid = NULL;
+                fast->rest_ticks[rel].final_diff = NULL;
+                fast->rest_ticks[rel].final_bits = NULL;
+                fast->rest_ticks[rel].final_diff_count = 0;
                 fast->rest_ticks[rel].count = 0;
                 fast->rest_ticks[rel].used = false;
             }
@@ -11979,8 +12039,11 @@ static void rf_debug_memory(struct render_fast *fast)
                              fast->sway_final_delta_count[i]) * sizeof(rf_delta_t);
     }
     for (int i = 0; i < fast->rest_tick_count; ++i) {
-        tick_d += (uint64_t)fast->rest_ticks[i].run_count * sizeof(rf_tick_run_t) +
-                  (uint64_t)fast->rest_ticks[i].count * sizeof(uint32_t);
+        const rf_rest_tick_t *tk = &fast->rest_ticks[i];
+        tick_d += (uint64_t)tk->run_count * sizeof(rf_tick_run_t) +
+                  (uint64_t)tk->count * sizeof(uint16_t) +
+                  (uint64_t)tk->final_diff_count * sizeof(uint16_t) +
+                  (uint64_t)((tk->count + 31u) >> 5) * sizeof(uint32_t);
     }
     for (int i = 0; i < RF_SHEEN_TABLE_COUNT; ++i) {
         const rf_sheen_table_t *t = &fast->sheen_tables[i];
@@ -12079,8 +12142,8 @@ static void rf_debug_memory(struct render_fast *fast)
             for (uint32_t ri = 0; ri < tk->run_count; ++ri) {
                 const rf_tick_run_t *r = &tk->runs[ri];
                 for (uint32_t k = 0; k < r->count; ++k) {
-                    const uint32_t v = tk->vals[r->off + k];
-                    if ((v & 0xFFFFu) == (v >> 16)) eq++;
+                    const uint32_t e = (uint32_t)r->off + k;
+                    if (rf_tick_final_at(tk, e) == tk->mid[e]) eq++;
                     if (rf_prim_slot_lookup(fast, r->idx + k) >= 0) inprim++;
                 }
             }

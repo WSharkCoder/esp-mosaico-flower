@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-/* Device-only compressed atlas staging: inflate the build-time zlib atlases
- * (petals.dat.z / hero.dat.z / fx.dat.z) into PSRAM and register the raw
- * names as Engine embedded assets before render_assets_init opens them. */
+/* Device-only compressed atlas staging: read the build-time zlib atlases
+ * (petals.dat.z / hero.dat.z / fx.dat.z) from the flower_res data partition,
+ * inflate them into PSRAM and register the raw names as Engine assets before
+ * render_assets_init opens them. */
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
@@ -12,7 +13,7 @@ extern "C" {
 
 typedef struct {
     uint32_t inflate_us;       /* total inflate + registration time */
-    uint32_t compressed_bytes; /* sum of embedded .dat.z asset sizes */
+    uint32_t compressed_bytes; /* sum of data-partition .dat.z payload sizes */
     uint32_t raw_bytes;        /* sum of decompressed atlas sizes in PSRAM */
     uint8_t atlas_count;       /* number of atlases prepared */
     uint8_t ready;

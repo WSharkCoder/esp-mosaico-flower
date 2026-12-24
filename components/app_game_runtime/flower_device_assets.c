@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-/* Device-only build-time compressed atlas loader. The CMake asset stage runs
- * assets_src/prepare_assets.py which zlib-compresses petals.dat / hero.dat /
- * fx.dat into FLZ1 containers. At startup (OFF/black screen) this module
- * inflates each atlas once into persistent PSRAM and registers the raw names
- * with the Engine asset table so the atlases load zero-copy from PSRAM. */
+/* Device-only build-time compressed atlas loader. The System Update data
+ * partition (`flower_res`) stores petals.dat.z / hero.dat.z / fx.dat.z packed
+ * as FLZ1 containers by tools/build_data_partition.py (using the cropped
+ * device frame subsets from assets_src/prepare_assets.py). At startup
+ * (OFF/black screen) this module reads each compressed block from flash,
+ * inflates it once into persistent PSRAM and registers the raw names with the
+ * Engine asset table so the atlases load zero-copy from PSRAM. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include "private/flower_device_assets.h"
+#include "private/flower_device_data.h"
 #include "raylib_lite_assets.h"
 #include "miniz.h"
 #include "esp_heap_caps.h"
@@ -47,23 +50,27 @@ static bool inflate_atlas(const char *packed, const char *raw_name,
                           tinfl_decompressor *dec, uint8_t **out_raw,
                           uint32_t *out_size, uint32_t *out_packed_size)
 {
-    raylib_lite_asset_view_t view = {0};
-    if (raylib_lite_asset_open(packed, &view) != RAYLIB_LITE_OK) {
+    uint32_t entry_offset = 0, entry_size = 0;
+    if (!flower_device_data_lookup(packed, &entry_offset, &entry_size)) {
         ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset missing %s", packed);
         return false;
     }
-    const size_t packed_size = view.size;
+    (void)entry_offset;
     bool ok = false;
     uint8_t *raw = NULL;
-    if (view.size < sizeof(flz_header_t)) {
+    uint8_t *packed_buf = NULL;
+    if (entry_size < sizeof(flz_header_t)) {
         ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s header truncated", packed);
         goto done;
     }
     flz_header_t header;
-    memcpy(&header, view.data, sizeof(header));
+    if (!flower_device_data_read(packed, 0, &header, sizeof(header))) {
+        ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s header read failed", packed);
+        goto done;
+    }
     if (header.magic != FLZ_MAGIC || header.version != FLZ_VERSION ||
         header.flags != 0u || !header.raw_size || !header.zlib_size ||
-        (uint64_t)sizeof(header) + header.zlib_size > view.size) {
+        (uint64_t)sizeof(header) + header.zlib_size > entry_size) {
         ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s bad FLZ header", packed);
         goto done;
     }
@@ -73,8 +80,19 @@ static bool inflate_atlas(const char *packed, const char *raw_name,
                  (unsigned long)header.raw_size);
         goto done;
     }
+    packed_buf = (uint8_t *)heap_caps_malloc(header.zlib_size,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!packed_buf) {
+        ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s packed alloc %lu failed", packed,
+                 (unsigned long)header.zlib_size);
+        goto done;
+    }
+    if (!flower_device_data_read(packed, sizeof(header), packed_buf, header.zlib_size)) {
+        ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s read failed", packed);
+        goto done;
+    }
     tinfl_init(dec);
-    const uint8_t *src = view.data + sizeof(header);
+    const uint8_t *src = packed_buf;
     size_t in_pos = 0, out_pos = 0;
     tinfl_status status = TINFL_STATUS_FAILED;
     for (;;) {
@@ -114,12 +132,12 @@ static bool inflate_atlas(const char *packed, const char *raw_name,
     }
     *out_raw = raw;
     *out_size = header.raw_size;
-    *out_packed_size = (uint32_t)packed_size;
+    *out_packed_size = entry_size;
     raw = NULL;
     ok = true;
 done:
+    if (packed_buf) heap_caps_free(packed_buf);
     if (raw) heap_caps_free(raw);
-    raylib_lite_asset_release(&view);
     return ok;
 }
 

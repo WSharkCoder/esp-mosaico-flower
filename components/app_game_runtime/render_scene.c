@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 /* Scene composition and low-level drawing helpers for the v11 flower effect.
  * Mirrors tools/design/anim/render.py draw order with Engine 2D primitives.
- * Trig-free math helper names are local to the runtime. */
+ * Trig-free math helper names are local to the runtime.
+ * Device builds always install the fast renderer (and the prerecorded frame
+ * source when ready) in render_assets_init; the slow render_scene fallback is
+ * kept for Host verification. Device atlases crop hero/fx frames to the fast
+ * subset, so frames referenced only here (echo552, popper/confetti/glint
+ * sprites, bloom, ...) resolve to the transparent 1x1 placeholder if this path
+ * is ever reached on device. */
 #include <math.h>
 #include <string.h>
 #include "private/render_internal.h"

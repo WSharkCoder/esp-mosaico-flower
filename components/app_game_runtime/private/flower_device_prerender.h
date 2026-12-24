@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    uint32_t asset_bytes;    /* embedded prerender asset size */
+    uint32_t asset_bytes;    /* data-partition prerender asset size */
     uint32_t max_frame_bytes;
     uint32_t frame_count;
     bool ready;

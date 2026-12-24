@@ -58,6 +58,9 @@ CONFIG_LV_USE_CLIB_SPRINTF=y
 
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_SPEED_250M=y
+# Large payloads live in the flower_res data partition and device atlases are
+# cropped to the fast-path frames, so XIP only copies the small app code and
+# rodata into PSRAM while keeping 30 fps sway/cache performance.
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_SPIRAM_MEMTEST=n
 

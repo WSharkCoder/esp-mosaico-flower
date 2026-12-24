@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 /* Device-only hardware JPEG decoder for the prerecorded frames:
- *   - assets_src/prerender_v11.bin: show..reveal, 81 480x480 4:4:4 JPEGs
- *   - assets_src/prerender_scatter_v11.bin: shake2 scatter, 46 frames
- * Both use the FLPR container (see tools/build_prerender.py). A single decoder
- * engine is created at startup; each frame lookup reads the segment's
- * offset/size dictionary and decodes RGB565 directly into the Engine
- * framebuffer when its alignment allows, otherwise into a PSRAM scratch
- * buffer followed by a PIE RGB565 copy. Flash-XIP input is attempted first;
- * if the driver rejects it, the JPEG bytes are copied into a PSRAM input
- * buffer. Every failure returns false so the live compositor can draw. */
+ *   - prerender_v11.bin: show..reveal, 81 480x480 4:4:4 JPEGs
+ *   - prerender_scatter_v11.bin: shake2 scatter, 46 frames
+ * Both FLPR containers live in the external flower_res data partition (see
+ * tools/build_data_partition.py). The first 1 KiB header/offset/size table of
+ * each segment is copied into static memory at init; each frame's JPEG bytes
+ * are read into a lazily allocated PSRAM input buffer and decoded RGB565
+ * directly into the Engine framebuffer when its alignment allows, otherwise
+ * into a lazily allocated PSRAM scratch buffer followed by a PIE RGB565 copy.
+ * Every failure returns false so the live compositor can draw. On device the
+ * fast renderer is always installed when prerender/fast init succeed; the
+ * slow render_scene fallback is Host-verified only and cannot resolve the
+ * frames cropped out of the device atlases. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "private/flower_device_prerender.h"
+#include "private/flower_device_data.h"
 #include "include/flower_frame_source.h"
-#include "raylib_lite_assets.h"
 #include "raylib_lite_rgb565.h"
 #include "driver/jpeg_decode.h"
 #include "driver/jpeg_types.h"
@@ -57,8 +60,9 @@ typedef struct __attribute__((packed)) {
 } pr_header_t;
 
 typedef struct {
-    raylib_lite_asset_view_t view;
-    const uint8_t *base;
+    const char *asset_name;
+    uint8_t table[PRERENDER_HEADER_SIZE];
+    uint32_t entry_size;
     uint32_t total_bytes;
     uint32_t frame_count;
     uint32_t offsets_off;
@@ -74,11 +78,12 @@ static uint8_t *s_out;
 static size_t s_out_size;
 static uint8_t *s_in;
 static size_t s_in_size;
+static uint32_t s_max_frame;
 static bool s_ready;
 static bool s_force_scratch;
-static bool s_copy_input;
 static bool s_warned_scratch;
-static bool s_warned_input;
+static bool s_warned_input_alloc;
+static bool s_warned_scratch_alloc;
 static bool s_warned_fail;
 static flower_device_prerender_info_t s_info;
 
@@ -114,6 +119,56 @@ static esp_err_t run_decode(const uint8_t *bits, uint32_t bits_size, uint8_t *ou
         return ESP_ERR_INVALID_SIZE;
     }
     return err;
+}
+
+static bool ensure_input_buffer(void)
+{
+    if (s_in && s_in_size >= s_max_frame) return true;
+    if (s_in) {
+        free(s_in);
+        s_in = NULL;
+        s_in_size = 0;
+    }
+    jpeg_decode_memory_alloc_cfg_t in_cfg = {
+        .buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER,
+    };
+    s_in = (uint8_t *)jpeg_alloc_decoder_mem(s_max_frame, &in_cfg, &s_in_size);
+    if (!s_in || s_in_size < s_max_frame) {
+        if (s_in) free(s_in);
+        s_in = NULL;
+        s_in_size = 0;
+        if (!s_warned_input_alloc) {
+            s_warned_input_alloc = true;
+            ESP_LOGW(PRERENDER_LOG_TAG, "flower_prerender input buffer unavailable");
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool ensure_scratch_buffer(void)
+{
+    if (s_out && s_out_size >= PRERENDER_FRAME_BYTES) return true;
+    if (s_out) {
+        free(s_out);
+        s_out = NULL;
+        s_out_size = 0;
+    }
+    jpeg_decode_memory_alloc_cfg_t out_cfg = {
+        .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER,
+    };
+    s_out = (uint8_t *)jpeg_alloc_decoder_mem(PRERENDER_FRAME_BYTES, &out_cfg, &s_out_size);
+    if (!s_out || s_out_size < PRERENDER_FRAME_BYTES) {
+        if (s_out) free(s_out);
+        s_out = NULL;
+        s_out_size = 0;
+        if (!s_warned_scratch_alloc) {
+            s_warned_scratch_alloc = true;
+            ESP_LOGW(PRERENDER_LOG_TAG, "flower_prerender output scratch alloc failed");
+        }
+        return false;
+    }
+    return true;
 }
 
 static bool copy_scratch_to_target(const uint8_t *out, uint16_t *dst, size_t stride_px)
@@ -155,87 +210,59 @@ static bool flower_device_prerender_cb(void *user, uint32_t frame_index, uint16_
     if (!s_ready || !seg || !dst || stride_px < PRERENDER_WIDTH) {
         return false;
     }
-    const uint8_t *base = seg->base;
-    const uint32_t offset = read_u32(base + seg->offsets_off + local * 4u);
-    const uint32_t size = read_u32(base + seg->sizes_off + local * 4u);
-    if (offset < PRERENDER_HEADER_SIZE || !size ||
+    const uint32_t offset =
+        read_u32(seg->table + seg->offsets_off + local * 4u);
+    const uint32_t size = read_u32(seg->table + seg->sizes_off + local * 4u);
+    if (offset < PRERENDER_HEADER_SIZE || !size || size > s_max_frame ||
         (uint64_t)offset + size > seg->total_bytes) {
         return false;
     }
-    const uint8_t *flash_bits = base + offset;
-    const bool can_copy = s_in && size <= s_in_size;
-    const bool can_direct = !s_force_scratch && direct_output_ok(dst, stride_px);
-    bool want_copy = s_copy_input && can_copy;
-    bool want_direct = can_direct;
-    uint8_t *out = want_direct ? (uint8_t *)dst : s_out;
-    if (!out || (!want_direct && (!s_out || s_out_size < PRERENDER_FRAME_BYTES))) {
+    if (!ensure_input_buffer() || size > s_in_size) return false;
+    if (!flower_device_data_read(seg->asset_name, offset, s_in, size)) {
+        if (!s_warned_fail) {
+            s_warned_fail = true;
+            ESP_LOGW(PRERENDER_LOG_TAG, "flower_prerender read frame=%lu failed",
+                     (unsigned long)frame_index);
+        }
         return false;
     }
-    uint32_t out_cap = want_direct ? PRERENDER_FRAME_BYTES : (uint32_t)s_out_size;
-    uint32_t produced = 0;
 
-    const uint8_t *bits = flash_bits;
-    uint32_t bits_size = size;
-    bool used_copied = false;
-    if (want_copy) {
-        memcpy(s_in, flash_bits, size);
-        bits = s_in;
-        used_copied = true;
+    const bool can_direct = !s_force_scratch && direct_output_ok(dst, stride_px);
+    bool want_direct = can_direct;
+    uint8_t *out = NULL;
+    uint32_t out_cap = 0;
+    if (want_direct) {
+        out = (uint8_t *)dst;
+        out_cap = PRERENDER_FRAME_BYTES;
+    } else {
+        if (!ensure_scratch_buffer()) return false;
+        out = s_out;
+        out_cap = (uint32_t)s_out_size;
     }
-    esp_err_t err = run_decode(bits, bits_size, out, out_cap, &produced);
+    uint32_t produced = 0;
+    esp_err_t err = run_decode(s_in, size, out, out_cap, &produced);
     const esp_err_t first_err = err;
 
     /* Direct framebuffer output rejected: retry the same bitstream into the
-     * PSRAM scratch buffer, then copy with the PIE RGB565 routine. */
-    if (err != ESP_OK && want_direct && s_out && s_out_size >= PRERENDER_FRAME_BYTES) {
-        esp_err_t scratch_err = run_decode(bits, bits_size, s_out, (uint32_t)s_out_size,
-                                           &produced);
-        if (scratch_err == ESP_OK) {
-            err = ESP_OK;
-            want_direct = false;
-            out = s_out;
-            if (!s_warned_scratch) {
-                s_warned_scratch = true;
-                ESP_LOGW(PRERENDER_LOG_TAG,
-                         "flower_prerender output scratch first_err=%d",
-                         (int)first_err);
-            }
-        }
-    }
-
-    /* Flash-XIP input rejected: copy the JPEG into the PSRAM input buffer and
-     * retry the preferred output path (direct first, then scratch). */
-    if (err != ESP_OK && !used_copied && can_copy) {
-        memcpy(s_in, flash_bits, size);
-        bits = s_in;
-        bits_size = size;
-        used_copied = true;
-        bool try_direct = can_direct;
-        uint8_t *try_out = try_direct ? (uint8_t *)dst : s_out;
-        uint32_t try_cap = try_direct ? PRERENDER_FRAME_BYTES : (uint32_t)s_out_size;
-        if (!try_out) return false;
-        esp_err_t copy_err = run_decode(bits, bits_size, try_out, try_cap, &produced);
-        if (copy_err != ESP_OK && try_direct) {
-            esp_err_t scratch_err = run_decode(bits, bits_size, s_out,
-                                               (uint32_t)s_out_size, &produced);
+     * lazily allocated PSRAM scratch buffer, then copy with the PIE RGB565
+     * routine. */
+    if (err != ESP_OK && want_direct) {
+        if (ensure_scratch_buffer()) {
+            esp_err_t scratch_err = run_decode(s_in, size, s_out, (uint32_t)s_out_size,
+                                               &produced);
             if (scratch_err == ESP_OK) {
-                copy_err = ESP_OK;
-                try_direct = false;
-                try_out = s_out;
+                err = ESP_OK;
+                want_direct = false;
+                out = s_out;
+                if (!s_warned_scratch) {
+                    s_warned_scratch = true;
+                    ESP_LOGW(PRERENDER_LOG_TAG,
+                             "flower_prerender output scratch first_err=%d",
+                             (int)first_err);
+                }
+            } else {
+                err = scratch_err;
             }
-        }
-        if (copy_err == ESP_OK) {
-            err = ESP_OK;
-            want_direct = try_direct;
-            out = try_out;
-        } else {
-            err = copy_err;
-        }
-        if (!s_warned_input) {
-            s_warned_input = true;
-            ESP_LOGW(PRERENDER_LOG_TAG,
-                     "flower_prerender input copy first_err=%d result=%d",
-                     (int)first_err, (int)copy_err);
         }
     }
 
@@ -247,8 +274,7 @@ static bool flower_device_prerender_cb(void *user, uint32_t frame_index, uint16_
         }
         return false;
     }
-    /* Remember the working combination for subsequent frames. */
-    s_copy_input = used_copied;
+    /* Remember the working output combination for subsequent frames. */
     s_force_scratch = !want_direct;
     if (want_direct) return true;
     return copy_scratch_to_target(out, dst, stride_px);
@@ -265,18 +291,23 @@ static void fallback_log_warn(const char *what, int err)
 static bool open_segment(const char *name, uint32_t expected_frames, pr_segment_t *seg)
 {
     memset(seg, 0, sizeof(*seg));
-    if (raylib_lite_asset_open(name, &seg->view) != RAYLIB_LITE_OK) {
+    uint32_t entry_offset = 0, entry_size = 0;
+    if (!flower_device_data_lookup(name, &entry_offset, &entry_size)) {
         ESP_LOGW(PRERENDER_LOG_TAG, "flower_prerender asset %s missing", name);
         return false;
     }
-    if (seg->view.size < PRERENDER_HEADER_SIZE || seg->view.size < sizeof(pr_header_t)) {
+    (void)entry_offset;
+    if (entry_size < PRERENDER_HEADER_SIZE || entry_size < sizeof(pr_header_t)) {
         fallback_log_warn("header", (int)ESP_ERR_INVALID_SIZE);
-        raylib_lite_asset_release(&seg->view);
+        return false;
+    }
+    if (!flower_device_data_read(name, 0, seg->table, PRERENDER_HEADER_SIZE)) {
+        fallback_log_warn("header", (int)ESP_FAIL);
         memset(seg, 0, sizeof(*seg));
         return false;
     }
     pr_header_t header;
-    memcpy(&header, seg->view.data, sizeof(header));
+    memcpy(&header, seg->table, sizeof(header));
     const uint32_t offsets_off = PRERENDER_OFFSETS_OFFSET;
     const uint32_t sizes_off = offsets_off + expected_frames * 4u;
     const uint32_t dict_end = sizes_off + expected_frames * 4u;
@@ -288,27 +319,26 @@ static bool open_segment(const char *name, uint32_t expected_frames, pr_segment_
         header.subsampling == 0u && header.flags == 0u &&
         header.total_bytes >= PRERENDER_HEADER_SIZE &&
         dict_end <= PRERENDER_HEADER_SIZE &&
-        (uint64_t)header.total_bytes <= seg->view.size &&
+        (uint64_t)header.total_bytes <= entry_size &&
         header.payload_bytes == header.total_bytes - PRERENDER_HEADER_SIZE &&
         header.max_frame_bytes > 0u && header.max_frame_bytes <= header.total_bytes;
     if (!valid) {
         fallback_log_warn("header-validate", (int)ESP_ERR_INVALID_ARG);
-        raylib_lite_asset_release(&seg->view);
         memset(seg, 0, sizeof(*seg));
         return false;
     }
     for (uint32_t i = 0; i < expected_frames; ++i) {
-        const uint32_t off = read_u32(seg->view.data + offsets_off + i * 4u);
-        const uint32_t size = read_u32(seg->view.data + sizes_off + i * 4u);
+        const uint32_t off = read_u32(seg->table + offsets_off + i * 4u);
+        const uint32_t size = read_u32(seg->table + sizes_off + i * 4u);
         if (off < PRERENDER_HEADER_SIZE || !size || size > header.max_frame_bytes ||
             (uint64_t)off + size > header.total_bytes) {
             fallback_log_warn("frame-table", (int)ESP_ERR_INVALID_ARG);
-            raylib_lite_asset_release(&seg->view);
             memset(seg, 0, sizeof(*seg));
             return false;
         }
     }
-    seg->base = seg->view.data;
+    seg->asset_name = name;
+    seg->entry_size = entry_size;
     seg->total_bytes = header.total_bytes;
     seg->frame_count = expected_frames;
     seg->offsets_off = offsets_off;
@@ -320,7 +350,6 @@ static bool open_segment(const char *name, uint32_t expected_frames, pr_segment_
 
 static void close_segment(pr_segment_t *seg)
 {
-    if (seg->view.data) raylib_lite_asset_release(&seg->view);
     memset(seg, 0, sizeof(*seg));
 }
 
@@ -341,13 +370,14 @@ static void prerender_release_state(void)
         s_in = NULL;
     }
     s_in_size = 0;
+    s_max_frame = 0;
     close_segment(&s_show);
     close_segment(&s_scatter);
     s_ready = false;
     s_force_scratch = false;
-    s_copy_input = false;
     s_warned_scratch = false;
-    s_warned_input = false;
+    s_warned_input_alloc = false;
+    s_warned_scratch_alloc = false;
     s_warned_fail = false;
     memset(&s_info, 0, sizeof(s_info));
 }
@@ -373,25 +403,12 @@ bool flower_device_prerender_init(void)
         prerender_release_state();
         return false;
     }
-    jpeg_decode_memory_alloc_cfg_t out_cfg = {
-        .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER,
-    };
-    s_out = (uint8_t *)jpeg_alloc_decoder_mem(PRERENDER_FRAME_BYTES, &out_cfg, &s_out_size);
-    if (!s_out || s_out_size < PRERENDER_FRAME_BYTES) {
-        fallback_log_warn("output-alloc", (int)ESP_ERR_NO_MEM);
-        prerender_release_state();
-        return false;
-    }
     uint32_t max_frame = s_show.max_frame_bytes;
     if (s_scatter.max_frame_bytes > max_frame) max_frame = s_scatter.max_frame_bytes;
-    jpeg_decode_memory_alloc_cfg_t in_cfg = {
-        .buffer_direction = JPEG_DEC_ALLOC_INPUT_BUFFER,
-    };
-    s_in = (uint8_t *)jpeg_alloc_decoder_mem(max_frame, &in_cfg, &s_in_size);
-    if (!s_in) {
-        ESP_LOGW(PRERENDER_LOG_TAG, "flower_prerender input buffer unavailable");
-    }
-    s_info.asset_bytes = (uint32_t)(s_show.view.size + s_scatter.view.size);
+    /* Input and output scratch buffers are allocated lazily on first use:
+     * direct framebuffer output normally needs no output scratch at all. */
+    s_max_frame = max_frame;
+    s_info.asset_bytes = s_show.entry_size + s_scatter.entry_size;
     s_info.max_frame_bytes = max_frame;
     s_info.frame_count = PRERENDER_TOTAL_FRAMES;
     s_info.ready = true;
@@ -402,7 +419,7 @@ bool flower_device_prerender_init(void)
 
 void flower_device_prerender_shutdown(void)
 {
-    if (!s_ready && !s_engine && !s_show.view.data && !s_scatter.view.data &&
+    if (!s_ready && !s_engine && !s_show.open && !s_scatter.open &&
         !s_out && !s_in) {
         return;
     }

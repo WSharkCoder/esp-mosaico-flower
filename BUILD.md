@@ -12,14 +12,16 @@
 ├── components/
 │   ├── app_game/              # 纯 C 状态机 / 粒子模型 / 烘焙数据（不依赖图形）
 │   └── app_game_runtime/      # Engine 适配、快渲染器、预渲染帧源与设备端基准工具
-├── assets_src/                # 烘焙好的图集与预渲染帧（构建时由引擎嵌入）
+├── assets_src/                # 烘焙好的图集与预渲染帧（Host 原始资源；设备端裁剪打包进 flower_res 分区）
 ├── game.sim.json              # Host 模拟器源文件清单
 ├── preview.html               # Host 模拟器网页控制台
 ├── docs/images/               # README 展示图片
 ├── release/
 │   ├── website/               # Mosaico Ideas 页面文案与封面
 │   └── device/                # 设备端中英文名称 / 描述 / 图标资源
-├── tools/host_cc/cc           # macOS Apple Clang 模拟器编译包装
+├── tools/
+│   ├── build_data_partition.py # 生成 flower_res 数据分区镜像（裁剪图集 + 预渲染帧容器）
+│   └── host_cc/cc             # macOS Apple Clang 模拟器编译包装
 ├── mosaico-ideas.json         # Mosaico Ideas 发布配置
 ├── CMakeLists.txt
 ├── partitions.csv
@@ -60,7 +62,7 @@ PYTHONPATH="$PWD/.tools/venv/lib/python3.12/site-packages" \
   --target iris --idf-path "$HOME/esp/esp-idf"
 ```
 
-产物是 `build/flower-system-update.irisfw`，通过 `mosaico.py iris ...` 刷写到设备（不直接使用 `idf.py flash` / esptool）。
+产物是 `build/flower-system-update.irisfw`（分区表、约 1.5 MiB 的 `main_app` 与约 11.5 MiB 的 `flower_res` 数据分区镜像），通过 `mosaico.py iris ...` 刷写到设备（不直接使用 `idf.py flash` / esptool）。
 
 ## 代码结构
 
@@ -70,10 +72,11 @@ PYTHONPATH="$PWD/.tools/venv/lib/python3.12/site-packages" \
   - `flower_registry.c` + `generated/`：数据驱动的花种注册表与碎冰蓝玫瑰 33 朵的烘焙数据
 - **`components/app_game_runtime`**（Engine ABI 适配与渲染）
   - `app_game_runtime.c`：Engine 适配、输入映射、状态快照与性能统计
-  - `render_assets.c` / `flower_device_assets.c`：图集加载；设备端把 FLZ1 压缩图集在启动时解压到 PSRAM
+  - `render_assets.c` / `flower_device_assets.c`：图集加载；设备端从 `flower_res` 数据分区读取裁剪后的 FLZ1 图集，启动时解压到 PSRAM
+  - `flower_device_data.c`：`flower_res` 分区容器（`FLD1`）的只读访问
   - `render_scene.c` / `render_burst.c`：场景合成、礼花筒、花瓣/亮片、摇曳与散落
   - `render_fast.c`：逐像素一致的快渲染器（预合成底板、LUT、双核摇曳行并行）
-  - `render_prerender.c` / `flower_device_prerender.c`：串场帧硬件 JPEG 预渲染源（81 帧）
+  - `render_prerender.c` / `flower_device_prerender.c`：串场帧硬件 JPEG 预渲染源（81 帧 + 46 散落帧，设备端从 `flower_res` 分区读帧）
   - `flower_bench.c` / `flower_probe.c`：设备端基准 RPC 与微基准（正常使用不参与）
 - **`main/game_entry.c`**：只负责选择 `app_game_runtime` 模块
 
@@ -83,7 +86,8 @@ PYTHONPATH="$PWD/.tools/venv/lib/python3.12/site-packages" \
 - 时间轴（设计秒）：OFF 纯黑 → 摇一摇唤醒 0.6 → 蓄力 → 1.1333 四角齐射 → 1.8933 花束显露 → 3.2834 落定 → 再摇吹散 4.633 → 摇曳 → 轻点花语 → 2.31 秒后回黑循环。
 - IMU 阈值：熄屏唤醒 `0.30 g`、活动中再次摇 `0.30 g`、摇晃方向检测 `0.17 g`（释放 `0.08 g`）；带 latch 防止抖动重复触发。
 - 摇曳快路径由 core 0 helper 任务与主任务按行切分（默认 split 260 行）；可用设备 RPC `swaycfg <prio> <split> [gcap]` 调试。
-- 资源：`assets_src/` 是烘焙好的图集（`petals.dat`、`hero.dat`、`fx.dat`）与预渲染帧（`prerender_v11.bin`、`prerender_scatter_v11.bin`），构建时由引擎脚本嵌入；`assets_src/prepare_assets.py` 负责准备 Host 与设备端资源。
+- 资源：`assets_src/` 是烘焙好的图集（`petals.dat`、`hero.dat`、`fx.dat`）与预渲染帧（`prerender_v11.bin`、`prerender_scatter_v11.bin`）；Host 直接使用完整原始资源，设备端由 `tools/build_data_partition.py` 裁剪打包成 `flower_res`（`data`/`0x40`）分区镜像并在启动时按需读入 PSRAM。`assets_src/prepare_assets.py` 负责准备 Host 资源并集中定义设备端帧裁剪清单。
+- 固件保留 `CONFIG_SPIRAM_XIP_FROM_PSRAM=y`（app 仅 ~1.5 MiB，XIP 副本约 1.5 MB），把大块一次性数据移出 app 镜像，以便 16 MiB PSRAM 标准机也能启动并维持 30 fps 性能。
 - 真机自测（ESP-Mosaico，R6j 固件）：主流程约 14–18 ms/帧，摇曳约 39 ms，轻点约 52 ms，回黑约 34 ms；开机自检的 Init / Rest / Sway 全部通过。
 
 ## 发布到 Mosaico Ideas

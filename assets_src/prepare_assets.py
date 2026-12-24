@@ -11,9 +11,11 @@ On device the CMake asset stage runs this script from
 ``build/.../native_example`` where no ``game.sim.json`` exists. There it packs
 each atlas into a ``<name>.z`` FLZ1 container (20-byte little-endian header
 ``magic "FLZ1", version, flags, raw_size, zlib_size, crc32`` followed by the
-zlib level-9 stream) so the firmware embeds ~2.88 MB instead of ~11.40 MB.
-``flower_device_assets.c`` inflates the containers into PSRAM at boot and
-registers the raw atlas names with the Engine asset table.
+zlib level-9 stream). Only the frames used by the device renderers are kept;
+the remaining frame-table entries point at one transparent 1x1 texel so name
+lookups stay valid. ``tools/build_data_partition.py`` reuses the same packing
+to build the external ``flower_res`` data-partition image, and
+``flower_device_assets.c`` inflates the containers into PSRAM at boot.
 """
 from __future__ import annotations
 
@@ -52,13 +54,16 @@ def build_mask(petals: Path, mask: Path) -> None:
     mask.write_bytes(header + data[HEADER.size:frames_end] + white + alpha)
 
 
-def compress_atlas(raw: Path, packed: Path) -> None:
-    data = raw.read_bytes()
-    stream = zlib.compress(data, 9)
+def compress_flz(raw: bytes) -> bytes:
+    stream = zlib.compress(raw, 9)
     header = FLZ_HEADER.pack(
-        FLZ_MAGIC, FLZ_VERSION, 0, len(data), len(stream),
-        zlib.crc32(data) & 0xFFFFFFFF)
-    packed.write_bytes(header + stream)
+        FLZ_MAGIC, FLZ_VERSION, 0, len(raw), len(stream),
+        zlib.crc32(raw) & 0xFFFFFFFF)
+    return header + stream
+
+
+def compress_atlas(raw: Path, packed: Path) -> None:
+    packed.write_bytes(compress_flz(raw.read_bytes()))
 
 
 def _asset_id(name: str) -> int:
@@ -68,12 +73,12 @@ def _asset_id(name: str) -> int:
     return value
 
 
-# Device-only petal subset. Rest baking (settled + early rest ticks) and the
-# four sway petals use only these 80 front-facing frames (the sway petals at
-# widths 30/28/36 select tier-3 frames pf06t3/pf24t3); the full 448-frame
-# atlas stays in assets_src for Host verification and generic fallback, while
-# the firmware embeds a remapped MSA1 with the unused frames pointing at one
-# transparent 1x1 texel. This still saves ~1.25 MB flash and ~3.97 MB PSRAM.
+# Device-only petal subset. Rest baking (settled + early rest ticks), the
+# four sway petals (widths 30/28/36 select tier-3 frames pf06t3/pf24t3), the
+# post-sway ticks and the sway/tick effect layers only use these 80
+# front-facing frames. The full 448-frame atlas stays in assets_src for Host
+# verification and generic fallback, while device builds pack a compact MSA1
+# whose unused frames point at one transparent 1x1 texel.
 DEVICE_PETAL_FRAMES = (
     "pf00t0", "pf00t1", "pf00t2", "pf01t0", "pf01t1", "pf01t2",
     "pf02t0", "pf02t1", "pf02t2", "pf03t0", "pf03t1", "pf03t2",
@@ -91,19 +96,32 @@ DEVICE_PETAL_FRAMES = (
     "pf27t1", "pf27t2",
 )
 
+# Device hero subset: fast renderer uses hero480, hero552 and the fullscreen
+# glints frame (the fourth name in render_assets.c; the atlas id is what
+# matters). echo552 is only drawn by the slow render_scene fallback.
+DEVICE_HERO_FRAMES = (
+    "hero480", "hero552", "glints480",
+)
 
-def build_device_petals(petals: Path, packed: Path) -> None:
-    """Pack only the device-required petal frames into a compact MSA1."""
-    import numpy as np
+# Device FX subset: fast renderer layers only these 7 full-screen/light maps.
+# Popper/confetti/glint sprites, bloom, charge/fire and shadow/text are only
+# referenced by the slow Host-verified renderer; their frame table entries
+# stay as 1x1 transparent placeholders.
+DEVICE_FX_FRAMES = (
+    "table_light", "ambient", "soft", "vignette", "scrim",
+    "sheen_base", "sheen_thin",
+)
 
-    data = petals.read_bytes()
+
+def pack_device_atlas(data: bytes, keep_names, label: str) -> bytes:
+    """Pack only the device-required frames into a compact FLZ1-wrapped MSA1."""
     magic, width, height, frame_count, flags, rgb_bytes, alpha_bytes = \
         HEADER.unpack_from(data)
     if magic != MAGIC or flags != 0:
-        raise SystemExit(f"unexpected atlas header in {petals}")
+        raise SystemExit(f"unexpected atlas header in {label}")
     pixels = width * height
     if rgb_bytes != pixels * 2 or alpha_bytes != pixels:
-        raise SystemExit(f"unexpected atlas layout in {petals}")
+        raise SystemExit(f"unexpected atlas layout in {label}")
     frames_end = HEADER.size + frame_count * FRAME.size
     frame_meta = []
     for i in range(frame_count):
@@ -111,29 +129,28 @@ def build_device_petals(petals: Path, packed: Path) -> None:
         frame_meta.append((fid, x, y, fw, fh, px, py))
     rgb_off = frames_end
     alpha_off = frames_end + rgb_bytes
-    rgb = np.frombuffer(data, dtype="<u2", count=pixels, offset=rgb_off).reshape(height, width)
-    alpha = np.frombuffer(data, dtype=np.uint8, count=pixels, offset=alpha_off).reshape(height, width)
-    used_ids = {_asset_id(name) for name in DEVICE_PETAL_FRAMES}
+    used_ids = {_asset_id(name) for name in keep_names}
     used = [f for f in frame_meta if f[0] in used_ids]
     if len(used) != len(used_ids):
         missing = used_ids - {f[0] for f in used}
-        raise SystemExit(f"petals atlas missing device frames: {sorted(missing)}")
+        raise SystemExit(f"{label} missing device frames: {sorted(missing)}")
+    if not used:
+        raise SystemExit(f"{label} has no device frames")
     # Keep the 1x1 transparent placeholder at (0, 0) and pack used frames
-    # starting at x=2, y=4 so no used origin collides with the placeholder.
+    # starting at x=2, y=4 so no used rect overlaps the placeholder. Search
+    # every shelf width between the narrowest fitting row and one full row.
     order = sorted(used, key=lambda f: (-f[4], -f[3], f[0]))
     pad = 2
+    min_w = max(f[3] for f in used) + 2 * pad
+    max_w = sum(f[3] for f in used) + (len(used) + 1) * pad
     best = None
-    for max_w in (64, 96, 128, 160, 192, 256, 320, 384):
+    for max_w in range(min_w, max_w + 1):
         x = pad
         y = 4
         row_h = 0
         placed = []
-        ok = True
         for f in order:
             fw, fh = f[3], f[4]
-            if fw + 2 * pad > max_w:
-                ok = False
-                break
             if x + fw + pad > max_w:
                 x = pad
                 y += row_h + pad
@@ -142,54 +159,66 @@ def build_device_petals(petals: Path, packed: Path) -> None:
             x += fw + pad
             if fh > row_h:
                 row_h = fh
-        if not ok:
-            continue
         aw = max_w
         ah = y + row_h + pad
         area = aw * ah
         if best is None or area < best[0]:
             best = (area, aw, ah, placed)
     if best is None:
-        raise SystemExit("cannot pack device petal atlas")
+        raise SystemExit(f"cannot pack device atlas: {label}")
     _area, aw, ah, placed = best
-    new_rgb = np.zeros((ah, aw), dtype=np.uint16)
-    new_alpha = np.zeros((ah, aw), dtype=np.uint8)
+    new_rgb = bytearray(aw * ah * 2)
+    new_alpha = bytearray(aw * ah)
     placed_by_id = {}
     for f, nx, ny in placed:
         fid, x, y, fw, fh, px, py = f
-        new_rgb[ny:ny + fh, nx:nx + fw] = rgb[y:y + fh, x:x + fw]
-        new_alpha[ny:ny + fh, nx:nx + fw] = alpha[y:y + fh, x:x + fw]
+        row_bytes = fw * 2
+        for row in range(fh):
+            src_rgb = rgb_off + ((y + row) * width + x) * 2
+            dst_rgb = ((ny + row) * aw + nx) * 2
+            new_rgb[dst_rgb:dst_rgb + row_bytes] = \
+                data[src_rgb:src_rgb + row_bytes]
+            src_a = alpha_off + (y + row) * width + x
+            dst_a = (ny + row) * aw + nx
+            new_alpha[dst_a:dst_a + fw] = data[src_a:src_a + fw]
         placed_by_id[fid] = (nx, ny, fw, fh)
     table = bytearray()
     for fid, x, y, fw, fh, px, py in frame_meta:
         if fid in placed_by_id:
             nx, ny, nw, nh = placed_by_id[fid]
             if (nw, nh) != (fw, fh):
-                raise SystemExit(f"petal frame size mismatch for id 0x{fid:08x}")
+                raise SystemExit(f"{label} frame size mismatch for id 0x{fid:08x}")
             table += FRAME.pack(fid, nx, ny, nw, nh, px, py)
         else:
             table += FRAME.pack(fid, 0, 0, 1, 1, px, py)
-    rgb_bytes_new = new_rgb.astype("<u2").tobytes()
-    alpha_bytes_new = new_alpha.tobytes()
-    header = HEADER.pack(MAGIC, aw, ah, frame_count, 0, len(rgb_bytes_new), len(alpha_bytes_new))
-    raw = header + bytes(table) + rgb_bytes_new + alpha_bytes_new
-    stream = zlib.compress(raw, 9)
-    flz = FLZ_HEADER.pack(FLZ_MAGIC, FLZ_VERSION, 0, len(raw), len(stream),
-                          zlib.crc32(raw) & 0xFFFFFFFF)
-    packed.write_bytes(flz + stream)
+    header = HEADER.pack(MAGIC, aw, ah, frame_count, 0,
+                         len(new_rgb), len(new_alpha))
+    raw = header + bytes(table) + bytes(new_rgb) + bytes(new_alpha)
+    return compress_flz(raw)
+
+
+def build_device_atlas(raw_path: Path, keep_names, packed: Path, label: str) -> None:
+    packed.write_bytes(pack_device_atlas(raw_path.read_bytes(), keep_names, label))
+
+
+def build_device_petals(petals: Path, packed: Path) -> None:
+    build_device_atlas(petals, DEVICE_PETAL_FRAMES, packed, "petals.dat")
 
 
 def main() -> int:
     assets_src = Path(__file__).resolve().parent
     project_root = assets_src.parent
     if not (project_root / "game.sim.json").is_file():
-        # Device CMake asset stage: pack atlases for the FLZ1 loader. The
-        # petal atlas is pruned to the rest/sway frames the device needs.
-        for name in ATLAS_NAMES:
-            if name == "petals.dat":
-                build_device_petals(assets_src / name, assets_src / (name + ".z"))
-            else:
-                compress_atlas(assets_src / name, assets_src / (name + ".z"))
+        # Device CMake asset stage: pack the cropped atlas subsets for the
+        # FLZ1 loader. The runtime reads the same payloads from the external
+        # flower_res data partition image.
+        for name, frames in (
+            ("petals.dat", DEVICE_PETAL_FRAMES),
+            ("hero.dat", DEVICE_HERO_FRAMES),
+            ("fx.dat", DEVICE_FX_FRAMES),
+        ):
+            build_device_atlas(assets_src / name, frames,
+                               assets_src / (name + ".z"), name)
         return 0
     generated = project_root / "assets" / "generated"
     generated.mkdir(parents=True, exist_ok=True)
