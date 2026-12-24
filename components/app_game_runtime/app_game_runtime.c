@@ -44,6 +44,12 @@ typedef struct {
     app_game_handle_t game;
     render_ctx_t render;
     bool held[HOST_ACTION_HELD_COUNT];
+#if defined(ESP_PLATFORM)
+    bool heavy_init_pending;
+    bool heavy_init_failed;
+    const char *asset_root;
+    uint64_t boot_start_us;
+#endif
 } host_state_t;
 
 #if defined(ESP_PLATFORM)
@@ -572,38 +578,33 @@ static bool flower_probe_bridge(app_game_handle_t game, void *user_ctx)
 }
 #endif
 
-static int initialize(void *value, const char *asset_root)
-{
-    host_state_t *state = value;
 #if defined(ESP_PLATFORM)
-    const uint64_t boot_start_us = (uint64_t)esp_timer_get_time();
-    flower_perf_init();
-#endif
-    const app_game_config_t config = {GAME_WIDTH, GAME_HEIGHT};
-    if (app_game_create(&config, &state->game) != APP_GAME_OK) {
-        return -1;
-    }
-    InitWindow(GAME_WIDTH, GAME_HEIGHT, GAME_NAME);
-    SetTargetFPS(GAME_TICK_HZ);
-    if (!render_assets_init(&state->render, asset_root)) {
-        app_game_destroy(&state->game);
-        return -1;
+static void flower_device_heavy_init(host_state_t *state)
+{
+    const uint64_t now_us = (uint64_t)esp_timer_get_time();
+    const uint64_t early_us =
+        now_us >= state->boot_start_us ? now_us - state->boot_start_us : 0u;
+    ESP_LOGI(FLOWER_PERF_LOG_TAG, "flower_boot early_ms=%lu",
+             (unsigned long)((early_us + 500u) / 1000u));
+    if (!render_assets_init(&state->render, state->asset_root)) {
+        ESP_LOGE(FLOWER_PERF_LOG_TAG, "flower_boot heavy_init_failed=1");
+        state->heavy_init_failed = true;
+        return;
     }
     render_fast_prepare_sway_petals(&state->render, state->game);
 #ifdef FLOWER_BENCH_DEVICE
     flower_bench_init();
-#if defined(ESP_PLATFORM)
     flower_bench_set_probe_handler(flower_probe_bridge, state);
 #endif
-#endif
-#if defined(ESP_PLATFORM)
     flower_device_assets_info_t assets;
     flower_device_prerender_info_t prerender;
     render_fast_diag_t fast_diag;
     flower_device_assets_get_info(&assets);
     flower_device_prerender_get_info(&prerender);
     render_fast_get_diag(&state->render, &fast_diag);
-    const uint64_t elapsed_us = (uint64_t)esp_timer_get_time() - boot_start_us;
+    const uint64_t after_us = (uint64_t)esp_timer_get_time();
+    const uint64_t elapsed_us =
+        after_us >= state->boot_start_us ? after_us - state->boot_start_us : 0u;
     ESP_LOGI(FLOWER_PERF_LOG_TAG,
              "flower_fast ready rest=%u sway=%u post=%u steady=%u "
              "rest_ms=%lu sway_ms=%lu post_ms=%lu show_ms=%lu sheen_ms=%lu "
@@ -658,6 +659,37 @@ static int initialize(void *value, const char *asset_root)
              (unsigned long)prerender.max_frame_bytes,
              (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+}
+#endif
+
+static int initialize(void *value, const char *asset_root)
+{
+    host_state_t *state = value;
+#if defined(ESP_PLATFORM)
+    state->boot_start_us = (uint64_t)esp_timer_get_time();
+    flower_perf_init();
+#endif
+    const app_game_config_t config = {GAME_WIDTH, GAME_HEIGHT};
+    if (app_game_create(&config, &state->game) != APP_GAME_OK) {
+        return -1;
+    }
+    InitWindow(GAME_WIDTH, GAME_HEIGHT, GAME_NAME);
+    SetTargetFPS(GAME_TICK_HZ);
+#if defined(ESP_PLATFORM)
+    state->asset_root = asset_root;
+    state->heavy_init_pending = true;
+#else
+    if (!render_assets_init(&state->render, asset_root)) {
+        app_game_destroy(&state->game);
+        return -1;
+    }
+    render_fast_prepare_sway_petals(&state->render, state->game);
+#ifdef FLOWER_BENCH_DEVICE
+    flower_bench_init();
+#if defined(ESP_PLATFORM)
+    flower_bench_set_probe_handler(flower_probe_bridge, state);
+#endif
+#endif
 #endif
     return 0;
 }
@@ -712,6 +744,11 @@ static void dispatch_action(host_state_t *state, int32_t code)
 static void input(void *value, const raylib_lite_game_input_v1_t *event)
 {
     host_state_t *state = value;
+#if defined(ESP_PLATFORM)
+    if (state->heavy_init_pending) {
+        return;
+    }
+#endif
     if (!event) {
         return;
     }
@@ -743,6 +780,13 @@ static void update(void *value)
 {
     host_state_t *state = value;
 #if defined(ESP_PLATFORM)
+    if (state->heavy_init_pending) {
+        flower_device_heavy_init(state);
+        state->heavy_init_pending = false;
+    }
+    if (state->heavy_init_failed) {
+        return;
+    }
     const bool perf_on = flower_perf_armed();
     const uint64_t start_us = perf_on ? (uint64_t)esp_timer_get_time() : 0u;
 #endif
@@ -773,6 +817,19 @@ static int render(void *value)
         return -1;
     }
 #if defined(ESP_PLATFORM)
+    if (state->heavy_init_failed) {
+        return -1;
+    }
+    if (state->heavy_init_pending) {
+        BeginDrawing();
+        if (!raylib_lite_raylib_frame_available()) {
+            EndDrawing();
+            return -1;
+        }
+        raylib_lite_raylib_clear_background(BLACK);
+        EndDrawing();
+        return 0;
+    }
     const bool perf_on = flower_perf_armed();
     const uint64_t perf_entry_us = perf_on ? (uint64_t)esp_timer_get_time() : 0u;
 #endif
