@@ -589,7 +589,10 @@ static void flower_device_heavy_init(host_state_t *state)
     flower_bench_init();
     flower_bench_set_probe_handler(flower_probe_bridge, state);
 #endif
-    if (!render_assets_bake_late(&state->render)) {
+    ESP_LOGI("flower", "flower_boot late_begin");
+    const bool late_ok = render_assets_bake_late(&state->render);
+    ESP_LOGI("flower", "flower_boot late_done");
+    if (!late_ok) {
         ESP_LOGE(FLOWER_PERF_LOG_TAG, "flower_boot heavy_init_failed=1");
         state->heavy_init_failed = true;
         return;
@@ -685,11 +688,12 @@ static int initialize(void *value, const char *asset_root)
         now_us >= state->boot_start_us ? now_us - state->boot_start_us : 0u;
     ESP_LOGI(FLOWER_PERF_LOG_TAG,
              "flower_boot early_init_ms=%lu free_internal=%lu "
-             "largest_internal=%lu free_spiram=%lu",
+             "largest_internal=%lu free_spiram=%lu rtc_free=%lu",
              (unsigned long)((early_init_us + 500u) / 1000u),
              (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_RTCRAM));
 #else
     if (!render_assets_init(&state->render, asset_root)) {
         app_game_destroy(&state->game);

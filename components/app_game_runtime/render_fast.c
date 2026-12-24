@@ -9994,7 +9994,21 @@ static bool rf_state_map_build(const char *name, rf_state_map_t *m,
     return true;
 }
 
-static bool rf_build_overlay_luts(render_ctx_t *ctx, struct render_fast *fast)
+static void rf_build_ambient_lut(render_ctx_t *ctx, struct render_fast *fast)
+{
+    (void)ctx;
+    if (!fast || fast->ambient_w != 240 || fast->ambient_h != 240) return;
+    const rf_atlas_t *fx = &fast->atlases[2];
+    if (!rf_state_map_build("ambient", &fast->ambient_map, fx, fast->ambient_x,
+                            fast->ambient_y, fast->ambient_w, fast->ambient_h,
+                            RF_OVERLAY_MAX_STATES, false, false, false, false)) {
+        /* Optional acceleration: fall back to the generic fullscreen blit. */
+        rf_state_map_free(&fast->ambient_map);
+    }
+}
+
+static bool rf_build_overlay_luts(render_ctx_t *ctx, struct render_fast *fast,
+                                  bool include_ambient)
 {
     const rf_atlas_t *hero = &fast->atlases[1];
     const rf_atlas_t *fx = &fast->atlases[2];
@@ -10077,14 +10091,10 @@ static bool rf_build_overlay_luts(render_ctx_t *ctx, struct render_fast *fast)
         }
     }
     /* Ambient (240x240 -> 480x480) is only drawn while baking rest/sway
-     * plates; its map is kept transient and released once those plates exist. */
-    if (fast->ambient_w == 240 && fast->ambient_h == 240) {
-        if (!rf_state_map_build("ambient", &fast->ambient_map, fx, fast->ambient_x,
-                                fast->ambient_y, fast->ambient_w, fast->ambient_h,
-                                RF_OVERLAY_MAX_STATES, false, false, false, false)) {
-            /* Optional acceleration: fall back to the generic fullscreen blit. */
-            rf_state_map_free(&fast->ambient_map);
-        }
+     * plates; on device it is built in the late bake stage so its hot table
+     * does not compete with the early internal-SRAM allocations. */
+    if (include_ambient) {
+        rf_build_ambient_lut(ctx, fast);
     }
     return true;
 }
@@ -12388,7 +12398,7 @@ static void rf_bake_plates(render_ctx_t *ctx)
     struct render_fast *fast = ctx->fast;
     /* Build overlay state maps once so every plate bake can use the compact
      * state-table passes. */
-    fast->rest_ready = rf_build_overlay_luts(ctx, fast);
+    fast->rest_ready = rf_build_overlay_luts(ctx, fast, true);
     rf_bake_plates_rest(ctx);
 }
 
@@ -12451,7 +12461,7 @@ bool render_fast_init_early(render_ctx_t *ctx)
     struct render_fast *fast = rf_open_fast(ctx);
     if (!fast) return false;
     fast->init_start_us = rf_now_us();
-    fast->rest_ready = rf_build_overlay_luts(ctx, fast);
+    fast->rest_ready = rf_build_overlay_luts(ctx, fast, false);
     const uint64_t sheen_t0 = rf_now_us();
     rf_build_sheen_tables(fast, ctx);
     fast->init_sheen_ms = rf_since_us(sheen_t0) / 1000U;
@@ -12463,6 +12473,9 @@ void render_fast_bake_late(render_ctx_t *ctx)
 {
     struct render_fast *fast = ctx ? ctx->fast : NULL;
     if (!fast) return;
+    /* Ambient is bake-only; build it here so its hot table does not spill the
+     * early sheen/petal tables into slow RTC RAM. It is freed after rest bake. */
+    rf_build_ambient_lut(ctx, fast);
     rf_bake_plates_rest(ctx);
     fast->init_total_ms = rf_since_us(fast->init_start_us) / 1000U;
 }
