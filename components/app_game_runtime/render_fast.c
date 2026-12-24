@@ -7379,7 +7379,11 @@ typedef struct {
 
 static rf_sway_job_t s_sway_job;
 static TaskHandle_t s_sway_helper_task;
+static StaticTask_t s_sway_helper_tcb;
+static StackType_t s_sway_helper_stack[RF_SWAY_HELPER_STACK_BYTES]
+    __attribute__((aligned(16)));
 static bool s_sway_helper_create_tried;
+static bool s_sway_helper_static_logged;
 static int s_sway_helper_split = RF_SWAY_HELPER_SPLIT;
 static UBaseType_t s_sway_helper_priority = (UBaseType_t)RF_SWAY_HELPER_PRIORITY;
 /* Start with the helper cache writeback enabled to measure its cost once,
@@ -7404,8 +7408,16 @@ static void rf_sway_helper_task(void *arg)
             seq == __atomic_load_n(&s_sway_job.done_seq, __ATOMIC_RELAXED)) {
             continue;
         }
-        const uint64_t t0 = rf_now_us();
         rf_sway_rows_stats_t rows;
+        static bool s_sway_helper_sp_logged;
+        if (!s_sway_helper_sp_logged) {
+            s_sway_helper_sp_logged = true;
+            const bool in_rtc = esp_ptr_in_rtc_dram_fast(&rows) ||
+                                esp_ptr_in_rtc_iram_fast(&rows);
+            ESP_LOGI("flower", "flower_fast sway_helper sp=%p in_rtc=%d",
+                     (void *)&rows, in_rtc ? 1 : 0);
+        }
+        const uint64_t t0 = rf_now_us();
         uint16_t *const band = s_sway_job.target +
             (size_t)s_sway_job.y0 * (size_t)APP_RENDER_W;
         rf_sway_full_rows(&s_sway_job.pose, &s_sway_job.hot, band,
@@ -7436,6 +7448,12 @@ static void rf_sway_helper_task(void *arg)
         __atomic_store_n(&s_sway_job.done_seq, seq, __ATOMIC_RELEASE);
         TaskHandle_t main_handle = s_sway_job.main_handle;
         if (main_handle) (void)xTaskNotifyGive(main_handle);
+        static bool s_sway_helper_hwm_logged;
+        if (!s_sway_helper_hwm_logged) {
+            s_sway_helper_hwm_logged = true;
+            ESP_LOGI("flower", "flower_fast sway_helper high_water=%lu",
+                     (unsigned long)uxTaskGetStackHighWaterMark(NULL));
+        }
     }
 }
 
@@ -7480,17 +7498,25 @@ static bool rf_sway_helper_ensure_task(void)
     if (s_sway_helper_task) return !s_sway_helper_disabled;
     if (s_sway_helper_disabled || s_sway_helper_create_tried) return false;
     s_sway_helper_create_tried = true;
-    const BaseType_t rc = xTaskCreatePinnedToCore(
+    s_sway_helper_task = xTaskCreateStaticPinnedToCore(
         rf_sway_helper_task, "sway_helper",
         (configSTACK_DEPTH_TYPE)RF_SWAY_HELPER_STACK_BYTES, NULL,
-        s_sway_helper_priority, &s_sway_helper_task, RF_SWAY_HELPER_CORE);
-    if (rc != pdPASS) {
-        s_sway_helper_task = NULL;
+        s_sway_helper_priority, s_sway_helper_stack, &s_sway_helper_tcb,
+        RF_SWAY_HELPER_CORE);
+    if (s_sway_helper_task == NULL) {
         s_sway_helper_disabled = true;
         ESP_LOGE("flower",
                  "flower_fast sway_helper=0 reason=create_failed rc=%d",
-                 (int)rc);
+                 (int)pdFAIL);
         return false;
+    }
+    if (!s_sway_helper_static_logged) {
+        s_sway_helper_static_logged = true;
+        ESP_LOGI("flower",
+                 "flower_fast sway_helper static_stack=%p tcb=%p rtc_free=%lu int_free=%lu",
+                 (void *)s_sway_helper_stack, (void *)&s_sway_helper_tcb,
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_RTCRAM),
+                 (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     }
     return true;
 }
