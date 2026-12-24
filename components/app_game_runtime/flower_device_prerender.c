@@ -383,15 +383,18 @@ static bool open_segment(const char *name, uint32_t expected_frames, pr_segment_
     uint32_t mapped_size = 0;
     if (flower_device_data_ptr(name, &mapped, &mapped_size) && mapped &&
         mapped_size == entry_size) {
-        /* Read the header/offset/size table straight from the partition map. */
+        /* Copy the header/offset/size table out of the partition map so it
+         * stays valid across a later unmap; map_base is only used for the
+         * per-frame JPEG bits. */
+        memcpy(seg->table_copy, mapped, PRERENDER_HEADER_SIZE);
         seg->map_base = (const uint8_t *)mapped;
-        seg->table = seg->map_base;
     } else if (!flower_device_data_read(name, 0, seg->table_copy, PRERENDER_HEADER_SIZE)) {
         fallback_log_warn("header", (int)ESP_FAIL);
         memset(seg, 0, sizeof(*seg));
         seg->table = seg->table_copy;
         return false;
     }
+    seg->table = seg->table_copy;
     pr_header_t header;
     memcpy(&header, seg->table, sizeof(header));
     const uint32_t offsets_off = PRERENDER_OFFSETS_OFFSET;
@@ -530,4 +533,30 @@ void flower_device_prerender_set_input_override(int mode)
     s_input_override = mode;
     s_input_mode = PR_INPUT_UNKNOWN;
     s_warned_flash_input = false;
+}
+
+void flower_device_prerender_prepare_unmap(void)
+{
+    /* The frame offset tables live in table_copy; only the per-frame JPEG
+     * mapping pointers need clearing before the partition is unmapped. */
+    s_show.map_base = NULL;
+    s_scatter.map_base = NULL;
+}
+
+void flower_device_prerender_rebind_mapping(void)
+{
+    pr_segment_t *segments[2] = {&s_show, &s_scatter};
+    for (int i = 0; i < 2; ++i) {
+        pr_segment_t *seg = segments[i];
+        seg->map_base = NULL;
+        if (!seg->open || !seg->asset_name) continue;
+        const void *mapped = NULL;
+        uint32_t mapped_size = 0;
+        if (flower_device_data_ptr(seg->asset_name, &mapped, &mapped_size) &&
+            mapped && mapped_size == seg->entry_size) {
+            seg->map_base = (const uint8_t *)mapped;
+        }
+    }
+    ESP_LOGI(PRERENDER_LOG_TAG, "flower_prerender rebind show=%d scatter=%d",
+             s_show.map_base ? 1 : 0, s_scatter.map_base ? 1 : 0);
 }
