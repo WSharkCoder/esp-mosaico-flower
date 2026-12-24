@@ -3,9 +3,11 @@
  * partition (`flower_res`) stores petals.dat.z / hero.dat.z / fx.dat.z packed
  * as FLZ1 containers by tools/build_data_partition.py (using the cropped
  * device frame subsets from assets_src/prepare_assets.py). At startup
- * (OFF/black screen) this module reads each compressed block from flash,
- * inflates it once into persistent PSRAM and registers the raw names with the
- * Engine asset table so the atlases load zero-copy from PSRAM. */
+ * (OFF/black screen) this module inflates each compressed block once into
+ * persistent PSRAM and registers the raw names with the Engine asset table so
+ * the atlases load zero-copy from PSRAM. Compressed bytes are fed to tinfl
+ * directly from the memory-mapped partition, so no full-size compressed
+ * staging buffer is allocated. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -22,6 +24,8 @@
 #define FLZ_MAGIC 0x315A4C46u /* "FLZ1" */
 #define FLZ_VERSION 1u
 #define FLZ_ATLAS_COUNT 3u
+/* Only used when the partition map is unavailable (read fallback). */
+#define FLZ_FALLBACK_CHUNK_BYTES 16384u
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -58,13 +62,20 @@ static bool inflate_atlas(const char *packed, const char *raw_name,
     (void)entry_offset;
     bool ok = false;
     uint8_t *raw = NULL;
-    uint8_t *packed_buf = NULL;
+    uint8_t *chunk = NULL;
     if (entry_size < sizeof(flz_header_t)) {
         ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s header truncated", packed);
         goto done;
     }
+    const void *mapped = NULL;
+    uint32_t mapped_size = 0;
+    const bool has_map =
+        flower_device_data_ptr(packed, &mapped, &mapped_size) && mapped != NULL &&
+        mapped_size == entry_size;
     flz_header_t header;
-    if (!flower_device_data_read(packed, 0, &header, sizeof(header))) {
+    if (has_map) {
+        memcpy(&header, mapped, sizeof(header));
+    } else if (!flower_device_data_read(packed, 0, &header, sizeof(header))) {
         ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s header read failed", packed);
         goto done;
     }
@@ -80,34 +91,62 @@ static bool inflate_atlas(const char *packed, const char *raw_name,
                  (unsigned long)header.raw_size);
         goto done;
     }
-    packed_buf = (uint8_t *)heap_caps_malloc(header.zlib_size,
-                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!packed_buf) {
-        ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s packed alloc %lu failed", packed,
-                 (unsigned long)header.zlib_size);
-        goto done;
-    }
-    if (!flower_device_data_read(packed, sizeof(header), packed_buf, header.zlib_size)) {
-        ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s read failed", packed);
-        goto done;
+    const uint8_t *src_chunk = NULL;
+    uint32_t chunk_len = 0;
+    uint32_t chunk_off = 0;
+    uint32_t source_remaining = 0;
+    uint32_t source_pos = sizeof(header);
+    if (has_map) {
+        src_chunk = (const uint8_t *)mapped + sizeof(header);
+        chunk_len = header.zlib_size;
+    } else {
+        chunk = (uint8_t *)heap_caps_malloc(FLZ_FALLBACK_CHUNK_BYTES,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!chunk) {
+            ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s packed alloc %lu failed",
+                     packed, (unsigned long)FLZ_FALLBACK_CHUNK_BYTES);
+            goto done;
+        }
+        src_chunk = chunk;
+        source_remaining = header.zlib_size;
     }
     tinfl_init(dec);
-    const uint8_t *src = packed_buf;
-    size_t in_pos = 0, out_pos = 0;
+    uint32_t out_pos = 0;
     tinfl_status status = TINFL_STATUS_FAILED;
     for (;;) {
-        size_t in_avail = header.zlib_size - in_pos;
-        size_t out_avail = header.raw_size - out_pos;
-        status = tinfl_decompress(
-            dec, src + in_pos, &in_avail, raw, raw + out_pos, &out_avail,
-            TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-        in_pos += in_avail;
-        out_pos += out_avail;
+        if (chunk_off == chunk_len) {
+            if (!source_remaining) {
+                status = TINFL_STATUS_FAILED;
+                break;
+            }
+            uint32_t want = source_remaining < FLZ_FALLBACK_CHUNK_BYTES
+                                ? source_remaining
+                                : FLZ_FALLBACK_CHUNK_BYTES;
+            if (!flower_device_data_read(packed, source_pos, chunk, want)) {
+                ESP_LOGE(FLOWER_ASSET_LOG_TAG, "flower_asset %s read failed", packed);
+                status = TINFL_STATUS_FAILED;
+                break;
+            }
+            source_pos += want;
+            source_remaining -= want;
+            chunk_len = want;
+            chunk_off = 0;
+        }
+        size_t in_avail = (size_t)(chunk_len - chunk_off);
+        size_t out_avail = (size_t)(header.raw_size - out_pos);
+        uint32_t flags = TINFL_FLAG_PARSE_ZLIB_HEADER |
+                         TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+        if (source_remaining > 0) flags |= TINFL_FLAG_HAS_MORE_INPUT;
+        status = tinfl_decompress(dec, src_chunk + chunk_off, &in_avail, raw,
+                                  raw + out_pos, &out_avail, flags);
+        chunk_off += (uint32_t)in_avail;
+        out_pos += (uint32_t)out_avail;
         if (status == TINFL_STATUS_DONE) break;
         if (status < TINFL_STATUS_DONE) break;
         /* Never spin without progress (or on an undersized output buffer). */
         if ((!in_avail && !out_avail) ||
-            (status == TINFL_STATUS_NEEDS_MORE_INPUT && !in_avail) ||
+            (status == TINFL_STATUS_NEEDS_MORE_INPUT && !in_avail &&
+             chunk_off < chunk_len) ||
             (status == TINFL_STATUS_HAS_MORE_OUTPUT && !out_avail) ||
             (status != TINFL_STATUS_NEEDS_MORE_INPUT &&
              status != TINFL_STATUS_HAS_MORE_OUTPUT)) {
@@ -136,7 +175,7 @@ static bool inflate_atlas(const char *packed, const char *raw_name,
     raw = NULL;
     ok = true;
 done:
-    if (packed_buf) heap_caps_free(packed_buf);
+    if (chunk) heap_caps_free(chunk);
     if (raw) heap_caps_free(raw);
     return ok;
 }

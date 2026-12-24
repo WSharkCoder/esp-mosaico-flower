@@ -3,9 +3,12 @@
  *   - prerender_v11.bin: show..reveal, 81 480x480 4:4:4 JPEGs
  *   - prerender_scatter_v11.bin: shake2 scatter, 46 frames
  * Both FLPR containers live in the external flower_res data partition (see
- * tools/build_data_partition.py). The first 1 KiB header/offset/size table of
- * each segment is copied into static memory at init; each frame's JPEG bytes
- * are read into a lazily allocated PSRAM input buffer and decoded RGB565
+ * tools/build_data_partition.py). The partition is memory-mapped (see
+ * flower_device_data.c), so the first 1 KiB header/offset/size table of each
+ * segment and every frame's JPEG bits are read directly from the mapping. Each
+ * frame is decoded RGB565 directly from the mapped flash pointer when the JPEG
+ * engine accepts it, otherwise copied into a lazily allocated PSRAM input
+ * buffer and retried; the working input strategy is remembered. Frames decode
  * directly into the Engine framebuffer when its alignment allows, otherwise
  * into a lazily allocated PSRAM scratch buffer followed by a PIE RGB565 copy.
  * Every failure returns false so the live compositor can draw. On device the
@@ -61,7 +64,9 @@ typedef struct __attribute__((packed)) {
 
 typedef struct {
     const char *asset_name;
-    uint8_t table[PRERENDER_HEADER_SIZE];
+    const uint8_t *table;
+    const uint8_t *map_base;
+    uint8_t table_copy[PRERENDER_HEADER_SIZE];
     uint32_t entry_size;
     uint32_t total_bytes;
     uint32_t frame_count;
@@ -70,6 +75,12 @@ typedef struct {
     uint32_t max_frame_bytes;
     bool open;
 } pr_segment_t;
+
+typedef enum {
+    PR_INPUT_UNKNOWN = 0,
+    PR_INPUT_FLASH_DIRECT,
+    PR_INPUT_PSRAM_COPY,
+} pr_input_mode_t;
 
 static pr_segment_t s_show;
 static pr_segment_t s_scatter;
@@ -81,6 +92,8 @@ static size_t s_in_size;
 static uint32_t s_max_frame;
 static bool s_ready;
 static bool s_force_scratch;
+static pr_input_mode_t s_input_mode;
+static bool s_warned_flash_input;
 static bool s_warned_scratch;
 static bool s_warned_input_alloc;
 static bool s_warned_scratch_alloc;
@@ -143,6 +156,13 @@ static bool ensure_input_buffer(void)
         }
         return false;
     }
+    return true;
+}
+
+static bool copy_mapped_input(const uint8_t *mapped_bits, uint32_t size)
+{
+    if (!ensure_input_buffer() || size > s_in_size) return false;
+    memcpy(s_in, mapped_bits, size);
     return true;
 }
 
@@ -217,14 +237,25 @@ static bool flower_device_prerender_cb(void *user, uint32_t frame_index, uint16_
         (uint64_t)offset + size > seg->total_bytes) {
         return false;
     }
-    if (!ensure_input_buffer() || size > s_in_size) return false;
-    if (!flower_device_data_read(seg->asset_name, offset, s_in, size)) {
-        if (!s_warned_fail) {
-            s_warned_fail = true;
-            ESP_LOGW(PRERENDER_LOG_TAG, "flower_prerender read frame=%lu failed",
-                     (unsigned long)frame_index);
+
+    /* The mapped partition keeps the JPEG bits in flash; only the read
+     * fallback (mmap unavailable) copies them into PSRAM here. */
+    const uint8_t *mapped_bits = NULL;
+    if (seg->map_base) {
+        if (offset > seg->entry_size || size > seg->entry_size - offset) {
+            return false;
         }
-        return false;
+        mapped_bits = seg->map_base + offset;
+    } else {
+        if (!ensure_input_buffer() || size > s_in_size) return false;
+        if (!flower_device_data_read(seg->asset_name, offset, s_in, size)) {
+            if (!s_warned_fail) {
+                s_warned_fail = true;
+                ESP_LOGW(PRERENDER_LOG_TAG, "flower_prerender read frame=%lu failed",
+                         (unsigned long)frame_index);
+            }
+            return false;
+        }
     }
 
     const bool can_direct = !s_force_scratch && direct_output_ok(dst, stride_px);
@@ -239,16 +270,48 @@ static bool flower_device_prerender_cb(void *user, uint32_t frame_index, uint16_
         out = s_out;
         out_cap = (uint32_t)s_out_size;
     }
+
+    /* Prefer decoding straight from the mapped flash pointer. If the engine
+     * rejects that input (e.g. DMA cannot fetch from the flash mapping), copy
+     * the bits into the lazily allocated PSRAM buffer and remember the
+     * working strategy so later frames skip the failed attempt. */
+    const uint8_t *bits = NULL;
+    bool input_is_copy = false;
+    if (!mapped_bits) {
+        bits = s_in;
+        input_is_copy = true;
+    } else if (s_input_mode == PR_INPUT_PSRAM_COPY) {
+        if (!copy_mapped_input(mapped_bits, size)) return false;
+        bits = s_in;
+        input_is_copy = true;
+    } else {
+        bits = mapped_bits;
+    }
+
     uint32_t produced = 0;
-    esp_err_t err = run_decode(s_in, size, out, out_cap, &produced);
+    esp_err_t err = run_decode(bits, size, out, out_cap, &produced);
     const esp_err_t first_err = err;
+
+    if (err != ESP_OK && mapped_bits && !input_is_copy) {
+        if (!s_warned_flash_input) {
+            s_warned_flash_input = true;
+            ESP_LOGW(PRERENDER_LOG_TAG,
+                     "flower_prerender direct flash input failed err=%d; using psram copy",
+                     (int)first_err);
+        }
+        if (copy_mapped_input(mapped_bits, size)) {
+            input_is_copy = true;
+            bits = s_in;
+            err = run_decode(bits, size, out, out_cap, &produced);
+        }
+    }
 
     /* Direct framebuffer output rejected: retry the same bitstream into the
      * lazily allocated PSRAM scratch buffer, then copy with the PIE RGB565
      * routine. */
     if (err != ESP_OK && want_direct) {
         if (ensure_scratch_buffer()) {
-            esp_err_t scratch_err = run_decode(s_in, size, s_out, (uint32_t)s_out_size,
+            esp_err_t scratch_err = run_decode(bits, size, s_out, (uint32_t)s_out_size,
                                                &produced);
             if (scratch_err == ESP_OK) {
                 err = ESP_OK;
@@ -274,7 +337,10 @@ static bool flower_device_prerender_cb(void *user, uint32_t frame_index, uint16_
         }
         return false;
     }
-    /* Remember the working output combination for subsequent frames. */
+    /* Remember the working input/output combination for subsequent frames. */
+    if (mapped_bits) {
+        s_input_mode = input_is_copy ? PR_INPUT_PSRAM_COPY : PR_INPUT_FLASH_DIRECT;
+    }
     s_force_scratch = !want_direct;
     if (want_direct) return true;
     return copy_scratch_to_target(out, dst, stride_px);
@@ -291,6 +357,7 @@ static void fallback_log_warn(const char *what, int err)
 static bool open_segment(const char *name, uint32_t expected_frames, pr_segment_t *seg)
 {
     memset(seg, 0, sizeof(*seg));
+    seg->table = seg->table_copy;
     uint32_t entry_offset = 0, entry_size = 0;
     if (!flower_device_data_lookup(name, &entry_offset, &entry_size)) {
         ESP_LOGW(PRERENDER_LOG_TAG, "flower_prerender asset %s missing", name);
@@ -301,9 +368,17 @@ static bool open_segment(const char *name, uint32_t expected_frames, pr_segment_
         fallback_log_warn("header", (int)ESP_ERR_INVALID_SIZE);
         return false;
     }
-    if (!flower_device_data_read(name, 0, seg->table, PRERENDER_HEADER_SIZE)) {
+    const void *mapped = NULL;
+    uint32_t mapped_size = 0;
+    if (flower_device_data_ptr(name, &mapped, &mapped_size) && mapped &&
+        mapped_size == entry_size) {
+        /* Read the header/offset/size table straight from the partition map. */
+        seg->map_base = (const uint8_t *)mapped;
+        seg->table = seg->map_base;
+    } else if (!flower_device_data_read(name, 0, seg->table_copy, PRERENDER_HEADER_SIZE)) {
         fallback_log_warn("header", (int)ESP_FAIL);
         memset(seg, 0, sizeof(*seg));
+        seg->table = seg->table_copy;
         return false;
     }
     pr_header_t header;
@@ -325,6 +400,7 @@ static bool open_segment(const char *name, uint32_t expected_frames, pr_segment_
     if (!valid) {
         fallback_log_warn("header-validate", (int)ESP_ERR_INVALID_ARG);
         memset(seg, 0, sizeof(*seg));
+        seg->table = seg->table_copy;
         return false;
     }
     for (uint32_t i = 0; i < expected_frames; ++i) {
@@ -334,6 +410,7 @@ static bool open_segment(const char *name, uint32_t expected_frames, pr_segment_
             (uint64_t)off + size > header.total_bytes) {
             fallback_log_warn("frame-table", (int)ESP_ERR_INVALID_ARG);
             memset(seg, 0, sizeof(*seg));
+            seg->table = seg->table_copy;
             return false;
         }
     }
@@ -375,6 +452,8 @@ static void prerender_release_state(void)
     close_segment(&s_scatter);
     s_ready = false;
     s_force_scratch = false;
+    s_input_mode = PR_INPUT_UNKNOWN;
+    s_warned_flash_input = false;
     s_warned_scratch = false;
     s_warned_input_alloc = false;
     s_warned_scratch_alloc = false;

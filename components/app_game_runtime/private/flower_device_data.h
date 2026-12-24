@@ -2,7 +2,9 @@
 /* Device-only reader for the external flower_res data partition container
  * built by tools/build_data_partition.py. The application image keeps only
  * code and small rodata; large runtime assets live in this writable data
- * partition and are copied into PSRAM on demand by the device loaders. */
+ * partition. The partition is memory-mapped once at boot so device loaders
+ * can decode/read directly from the flash mapping; a read fallback keeps
+ * working if mapping is unavailable. */
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,9 +26,19 @@ extern "C" {
  * entry is missing/corrupt. Boot-time init path only; no locking. */
 bool flower_device_data_lookup(const char *name, uint32_t *offset, uint32_t *size);
 
-/* Read len bytes starting at rel_offset within the named entry. */
+/* Return the memory-mapped pointer and size of the named entry. The pointer is
+ * valid until flower_device_data_shutdown(). Returns false when the entry is
+ * missing or the partition is not mapped (callers then use
+ * flower_device_data_read). */
+bool flower_device_data_ptr(const char *name, const void **data, uint32_t *size);
+
+/* Read len bytes starting at rel_offset within the named entry. Uses the
+ * mapping when available and falls back to esp_partition_read otherwise. */
 bool flower_device_data_read(const char *name, uint32_t rel_offset, void *dst,
                              size_t len);
+
+/* Release the partition mapping and reset cached container state. */
+void flower_device_data_shutdown(void);
 
 #ifdef __cplusplus
 }

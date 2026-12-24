@@ -7,8 +7,10 @@
  *   table   entry_count x { char name[32], u32 offset, u32 size,
  *                           u32 crc32, u32 reserved }
  *   0x1000  payloads aligned to 4 KiB
- * The header and entry table are cached once in internal RAM at boot; reads
- * go through esp_partition_read into caller buffers. */
+ * The partition is mapped into the data address space once when opened and
+ * the map is kept until shutdown, so callers read payloads with normal cached
+ * loads instead of slow esp_partition_read() calls. If mapping fails, a
+ * warning is logged and the reader falls back to esp_partition_read(). */
 #include <string.h>
 #include "private/flower_device_data.h"
 #include "esp_log.h"
@@ -34,10 +36,35 @@ typedef struct __attribute__((packed)) {
 } flower_data_entry_t;
 
 static const esp_partition_t *s_partition;
+static const uint8_t *s_map_base;
+static esp_partition_mmap_handle_t s_map_handle;
+static bool s_mapped;
 static flower_data_header_t s_header;
 static flower_data_entry_t s_entries[FLOWER_DATA_MAX_ENTRIES];
 static bool s_ready;
 static bool s_attempted;
+
+static void release_mapping(void)
+{
+    if (s_mapped) {
+        esp_partition_munmap(s_map_handle);
+        s_mapped = false;
+    }
+    s_map_base = NULL;
+    s_map_handle = 0;
+}
+
+static esp_err_t read_raw(uint32_t offset, void *dst, size_t len)
+{
+    if (s_mapped) {
+        if ((uint64_t)offset + (uint64_t)len > s_partition->size) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        memcpy(dst, s_map_base + offset, len);
+        return ESP_OK;
+    }
+    return esp_partition_read(s_partition, offset, dst, len);
+}
 
 static bool open_container(void)
 {
@@ -53,8 +80,36 @@ static bool open_container(void)
                  FLOWER_DATA_PARTITION_LABEL);
         return false;
     }
-    if (esp_partition_read(s_partition, 0, &s_header, sizeof(s_header)) != ESP_OK) {
+    /* BLOCKS_WRITE keeps the flash MMU mapping while XIP runs from PSRAM and
+     * avoids cache disabling; flash writes are blocked until unmap. */
+    const void *map_base = NULL;
+    esp_partition_mmap_handle_t map_handle = 0;
+    esp_err_t map_err = esp_partition_mmap(
+        s_partition, 0, s_partition->size,
+        (esp_partition_mmap_flag_t)(ESP_PARTITION_MMAP_DATA |
+                                    ESP_PARTITION_MMAP_BLOCKS_WRITE),
+        &map_base, &map_handle);
+    if (map_err == ESP_OK && map_base) {
+        s_map_base = (const uint8_t *)map_base;
+        s_map_handle = map_handle;
+        s_mapped = true;
+    } else {
+        if (map_err == ESP_OK) {
+            /* spi_flash_mmap can report success with a NULL pointer when the
+             * physical range was already mapped; release its handle and use
+             * the read fallback instead. */
+            if (map_handle) esp_partition_munmap(map_handle);
+            map_err = ESP_ERR_INVALID_STATE;
+        }
+        ESP_LOGW(FLOWER_DATA_LOG_TAG,
+                 "flower_data mmap failed err=%d; using read fallback",
+                 (int)map_err);
+        s_map_base = NULL;
+        s_mapped = false;
+    }
+    if (read_raw(0, &s_header, sizeof(s_header)) != ESP_OK) {
         ESP_LOGE(FLOWER_DATA_LOG_TAG, "flower_data header read failed");
+        release_mapping();
         return false;
     }
     if (s_header.magic != FLOWER_DATA_MAGIC ||
@@ -67,14 +122,16 @@ static bool open_container(void)
                 (uint64_t)s_header.entry_count * sizeof(flower_data_entry_t) >
             s_header.total_size) {
         ESP_LOGE(FLOWER_DATA_LOG_TAG, "flower_data bad header");
+        release_mapping();
         return false;
     }
     for (uint32_t i = 0; i < s_header.entry_count; ++i) {
         const uint32_t entry_off = s_header.table_offset +
                                    i * (uint32_t)sizeof(flower_data_entry_t);
-        if (esp_partition_read(s_partition, entry_off, &s_entries[i],
-                               sizeof(flower_data_entry_t)) != ESP_OK) {
+        if (read_raw(entry_off, &s_entries[i], sizeof(flower_data_entry_t)) !=
+            ESP_OK) {
             ESP_LOGE(FLOWER_DATA_LOG_TAG, "flower_data table read failed");
+            release_mapping();
             return false;
         }
         const flower_data_entry_t *entry = &s_entries[i];
@@ -84,6 +141,7 @@ static bool open_container(void)
             entry->offset < FLOWER_DATA_ALIGN ||
             (uint64_t)entry->offset + entry->size > s_header.total_size) {
             ESP_LOGE(FLOWER_DATA_LOG_TAG, "flower_data bad entry %u", i);
+            release_mapping();
             return false;
         }
     }
@@ -104,6 +162,23 @@ bool flower_device_data_lookup(const char *name, uint32_t *offset, uint32_t *siz
     return false;
 }
 
+bool flower_device_data_ptr(const char *name, const void **data, uint32_t *size)
+{
+    if (!name || !data || !open_container()) return false;
+    if (!s_mapped || !s_map_base) return false;
+    for (uint32_t i = 0; i < s_header.entry_count; ++i) {
+        if (strcmp(s_entries[i].name, name) == 0) {
+            const flower_data_entry_t *entry = &s_entries[i];
+            /* s_map_base is the partition start returned by the offset-0 mmap;
+             * add entry->offset exactly once. */
+            *data = s_map_base + entry->offset;
+            if (size) *size = entry->size;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool flower_device_data_read(const char *name, uint32_t rel_offset, void *dst,
                              size_t len)
 {
@@ -112,12 +187,21 @@ bool flower_device_data_read(const char *name, uint32_t rel_offset, void *dst,
     if (!flower_device_data_lookup(name, &offset, &size)) return false;
     if (rel_offset > size || len > (size_t)(size - rel_offset)) return false;
     if (!len) return true;
-    const esp_err_t err = esp_partition_read(
-        s_partition, (size_t)offset + rel_offset, dst, len);
+    const esp_err_t err = read_raw(offset + rel_offset, dst, len);
     if (err != ESP_OK) {
         ESP_LOGE(FLOWER_DATA_LOG_TAG, "flower_data read %s failed err=%d",
                  name, (int)err);
         return false;
     }
     return true;
+}
+
+void flower_device_data_shutdown(void)
+{
+    release_mapping();
+    s_partition = NULL;
+    memset(&s_header, 0, sizeof(s_header));
+    memset(s_entries, 0, sizeof(s_entries));
+    s_ready = false;
+    s_attempted = false;
 }

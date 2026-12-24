@@ -8,6 +8,7 @@
 #if defined(ESP_PLATFORM)
 #include "private/flower_device_assets.h"
 #include "private/flower_device_prerender.h"
+#include "private/flower_device_data.h"
 #endif
 #if defined(RAYLIB_LITE_HOST_SIMULATION) && !defined(RAYLIB_LITE_GAME_NATIVE)
 #include "host_asset_runtime.h"
@@ -72,6 +73,7 @@ void render_assets_shutdown(render_ctx_t *ctx) {
 #if defined(ESP_PLATFORM)
     flower_device_prerender_shutdown();
     flower_device_assets_shutdown();
+    flower_device_data_shutdown();
 #endif
     memset(ctx, 0, sizeof(*ctx));
 }
