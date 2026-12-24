@@ -19,6 +19,11 @@
       "release/website/cover-bouquet.png",
       "release/website/cover-petal-storm.png",
       "release/website/cover-flower-language.png"
+    ],
+    "resources": [
+      "release/website/images/run-08-rest.png",
+      "release/website/images/run-09-scatter.png",
+      "release/website/images/run-12-tap.png"
     ]
   },
   "device": {

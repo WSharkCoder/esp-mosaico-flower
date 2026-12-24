@@ -6,15 +6,15 @@
 
 摇一摇，四角礼花齐鸣，花瓣如潮漫过屏幕；潮水退去，碎冰蓝玫瑰在花墙尽头现身。
 
-![花瓣落在花束上](https://mosaico.ai/api/v1/files/media/856/0b922105f1dd.png)
+![花瓣落在花束上](images/run-08-rest.png)
 
 再摇一摇，落在花束上的花瓣随风散去。
 
-![再摇一摇，落瓣吹散](https://mosaico.ai/api/v1/files/media/856/8d2fb05ffa2b.png)
+![再摇一摇，落瓣吹散](images/run-09-scatter.png)
 
 轻晃，花束摇曳；轻点，一行花语浮现——
 
-![轻点屏幕，花语浮现](https://mosaico.ai/api/v1/files/media/856/e00e5bfc1ca0.png)
+![轻点屏幕，花语浮现](images/run-12-tap.png)
 
 ---
 

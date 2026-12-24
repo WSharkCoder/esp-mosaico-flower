@@ -13,15 +13,19 @@
 │   ├── app_game/              # 纯 C 状态机 / 粒子模型 / 烘焙数据（不依赖图形）
 │   └── app_game_runtime/      # Engine 适配、快渲染器、预渲染帧源与设备端基准工具
 ├── assets_src/                # 烘焙好的图集与预渲染帧（Host 原始资源；设备端裁剪打包进 flower_res 分区）
+│   └── text_line_mask.png     # 花语行书字模掩码（由 tools/apply_text_mask.py 写入 fx.dat）
 ├── game.sim.json              # Host 模拟器源文件清单
 ├── preview.html               # Host 模拟器网页控制台
 ├── docs/images/               # README 展示图片
 ├── release/
-│   ├── website/               # Mosaico Ideas 页面文案与封面
+│   ├── website/               # Mosaico Ideas 页面文案、封面与页面图片
+│   │   └── images/            # 官网正文内嵌页面图片（rest / scatter / tap）
 │   └── device/                # 设备端中英文名称 / 描述 / 图标资源
 ├── tools/
+│   ├── apply_text_mask.py     # 将花语字模掩码写入 fx.dat 的 text 帧
 │   ├── build_data_partition.py # 生成 flower_res 数据分区镜像（裁剪图集 + 预渲染帧容器）
-│   └── host_cc/cc             # macOS Apple Clang 模拟器编译包装
+│   ├── host_cc/cc             # macOS Apple Clang 模拟器编译包装
+│   └── make_device_particle_tables.py # 生成设备端精简粒子表（500 花瓣 / 300 亮片）
 ├── mosaico-ideas.json         # Mosaico Ideas 发布配置
 ├── CMakeLists.txt
 ├── partitions.csv
@@ -88,11 +92,11 @@ PYTHONPATH="$PWD/.tools/venv/lib/python3.12/site-packages" \
 - 摇曳快路径由 core 0 helper 任务与主任务按行切分（默认 split 260 行）；可用设备 RPC `swaycfg <prio> <split> [gcap]` 调试。
 - 资源：`assets_src/` 是烘焙好的图集（`petals.dat`、`hero.dat`、`fx.dat`）与预渲染帧（`prerender_v11.bin`、`prerender_scatter_v11.bin`）；Host 直接使用完整原始资源，设备端由 `tools/build_data_partition.py` 裁剪打包成 `flower_res`（`data`/`0x40`）分区镜像并在启动时按需读入 PSRAM。`assets_src/prepare_assets.py` 负责准备 Host 资源并集中定义设备端帧裁剪清单。
 - 固件保留 `CONFIG_SPIRAM_XIP_FROM_PSRAM=y`（app 仅 ~1.5 MiB，XIP 副本约 1.5 MB），把大块一次性数据移出 app 镜像，以便 16 MiB PSRAM 标准机也能启动并维持 30 fps 性能。
-- 真机自测（ESP-Mosaico，R6j 固件）：主流程约 14–18 ms/帧，摇曳约 39 ms，轻点约 52 ms，回黑约 34 ms；开机自检的 Init / Rest / Sway 全部通过。
+- 真机自测（ESP-Mosaico，最终 R6L-11 固件）：主流程约 15–16 ms/帧，摇曳约 40 ms，轻点花语约 50 ms，回黑约 34 ms；开机约 3.4 秒完成首帧并标记健康（退出 Idea Run 卡住），后台预烘焙约 37 秒后进入 30 fps 稳定展示；设备端粒子表精简到 500 花瓣 / 300 亮片（Host 保留 1057 / 600，v11 视觉逐像素一致）。
 
 ## 发布到 Mosaico Ideas
 
-发布配置在根目录 `mosaico-ideas.json`：分类「感知交互」（29），固件指向 `build/flower-system-update.irisfw`，页面文案与封面在 `release/website/`，设备端中英文展示资源在 `release/device/`。
+发布配置在根目录 `mosaico-ideas.json`：分类「感知交互」（29），固件指向 `build/flower-system-update.irisfw`，页面文案、封面与页面图片在 `release/website/`，设备端中英文展示资源在 `release/device/`。
 
 ```sh
 .tools/venv/bin/python mosaico.py project package --project projects/flower --output dist/flower-release.zip
