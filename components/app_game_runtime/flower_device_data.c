@@ -80,14 +80,16 @@ static bool open_container(void)
                  FLOWER_DATA_PARTITION_LABEL);
         return false;
     }
-    /* BLOCKS_WRITE keeps the flash MMU mapping while XIP runs from PSRAM and
-     * avoids cache disabling; flash writes are blocked until unmap. */
+    /* Do NOT add ESP_PARTITION_MMAP_BLOCKS_WRITE here: without it the mapping
+     * is permanent and spi_flash_mmap releases the mmap lock immediately, so
+     * the mapping stays readable while flash writes/erases proceed. With
+     * BLOCKS_WRITE the lock is held until munmap, blocking every later flash
+     * write (OTA health, NVS) and deadlocking the main task. */
     const void *map_base = NULL;
     esp_partition_mmap_handle_t map_handle = 0;
     esp_err_t map_err = esp_partition_mmap(
         s_partition, 0, s_partition->size,
-        (esp_partition_mmap_flag_t)(ESP_PARTITION_MMAP_DATA |
-                                    ESP_PARTITION_MMAP_BLOCKS_WRITE),
+        (esp_partition_mmap_flag_t)ESP_PARTITION_MMAP_DATA,
         &map_base, &map_handle);
     if (map_err == ESP_OK && map_base) {
         s_map_base = (const uint8_t *)map_base;
