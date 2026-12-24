@@ -11,7 +11,8 @@ On device the CMake asset stage runs this script from
 ``build/.../native_example`` where no ``game.sim.json`` exists. There it packs
 each atlas into a ``<name>.z`` FLZ1 container (20-byte little-endian header
 ``magic "FLZ1", version, flags, raw_size, zlib_size, crc32`` followed by the
-zlib level-9 stream). Only the frames used by the device renderers are kept;
+zlib level-9 stream). Only the frames used by the device renderers (plus the
+calligraphy tap text frame) are kept;
 the remaining frame-table entries point at one transparent 1x1 texel so name
 lookups stay valid. ``tools/build_data_partition.py`` reuses the same packing
 to build the external ``flower_res`` data-partition image, and
@@ -103,13 +104,13 @@ DEVICE_HERO_FRAMES = (
     "hero480", "hero552", "glints480",
 )
 
-# Device FX subset: fast renderer layers only these 7 full-screen/light maps.
-# Popper/confetti/glint sprites, bloom, charge/fire and shadow/text are only
+# Device FX subset: fast renderer layers plus the calligraphy tap text frame.
+# Popper/confetti/glint sprites, bloom, charge/fire and shadow are only
 # referenced by the slow Host-verified renderer; their frame table entries
 # stay as 1x1 transparent placeholders.
 DEVICE_FX_FRAMES = (
     "table_light", "ambient", "soft", "vignette", "scrim",
-    "sheen_base", "sheen_thin",
+    "sheen_base", "sheen_thin", "text",
 )
 
 
