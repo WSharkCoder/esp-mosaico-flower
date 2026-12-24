@@ -10993,6 +10993,39 @@ static bool rf_build_rest_prim_tables(struct render_fast *fast, const uint16_t *
 }
 
 
+#if defined(ESP_PLATFORM)
+static inline uint32_t rf_bake_spiram_free(void)
+{
+    const size_t free_bytes = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    return (uint32_t)(free_bytes > UINT32_MAX ? UINT32_MAX : free_bytes);
+}
+
+static unsigned long rf_bake_stage_ms(uint64_t start_us, uint64_t end_us)
+{
+    const uint64_t delta = end_us >= start_us ? end_us - start_us : 0u;
+    return (unsigned long)((delta + 500u) / 1000u);
+}
+
+static void rf_bake_rest_profile_log(
+    uint64_t t0_us, uint64_t setup_us, uint64_t levels_us,
+    uint64_t steady_us, uint64_t early_us, uint64_t end_us,
+    uint32_t free_start, uint32_t free_setup, uint32_t free_levels,
+    uint32_t free_steady, uint32_t free_early, uint32_t free_end)
+{
+    ESP_LOGI("flower",
+             "flower_bake rest setup_ms=%lu levels_ms=%lu steady_ms=%lu "
+             "early_ms=%lu free_start=%lu free_setup=%lu free_levels=%lu "
+             "free_steady=%lu free_early=%lu free_end=%lu",
+             rf_bake_stage_ms(t0_us, setup_us),
+             rf_bake_stage_ms(setup_us, levels_us),
+             rf_bake_stage_ms(levels_us, steady_us),
+             rf_bake_stage_ms(steady_us, early_us),
+             (unsigned long)free_start, (unsigned long)free_setup,
+             (unsigned long)free_levels, (unsigned long)free_steady,
+             (unsigned long)free_early, (unsigned long)free_end);
+}
+#endif
+
 /* Bake rest plates from a scratch model advanced to REST.
  * Settled chain:
  *   base(level)  = bgd + hero480 + ambient(level) + shadows + petals
@@ -11008,12 +11041,40 @@ static bool rf_build_rest_prim_tables(struct render_fast *fast, const uint16_t *
 static void rf_bake_rest_plates(render_ctx_t *ctx)
 {
     struct render_fast *fast = ctx->fast;
+#if defined(ESP_PLATFORM)
+    const uint64_t prof_t0 = (uint64_t)esp_timer_get_time();
+    const uint32_t prof_free_start = rf_bake_spiram_free();
+    uint64_t prof_t_setup = prof_t0;
+    uint64_t prof_t_levels = prof_t0;
+    uint64_t prof_t_steady = prof_t0;
+    uint64_t prof_t_early = prof_t0;
+    uint32_t prof_free_setup = prof_free_start;
+    uint32_t prof_free_levels = prof_free_start;
+    uint32_t prof_free_steady = prof_free_start;
+    uint32_t prof_free_early = prof_free_start;
+#endif
     app_game_config_t config = {APP_RENDER_W, APP_RENDER_H};
     app_game_handle_t game = NULL;
-    if (app_game_create(&config, &game) != APP_GAME_OK) return;
+    if (app_game_create(&config, &game) != APP_GAME_OK) {
+#if defined(ESP_PLATFORM)
+        rf_bake_rest_profile_log(
+            prof_t0, prof_t_setup, prof_t_levels, prof_t_steady, prof_t_early,
+            (uint64_t)esp_timer_get_time(), prof_free_start, prof_free_setup,
+            prof_free_levels, prof_free_steady, prof_free_early,
+            rf_bake_spiram_free());
+#endif
+        return;
+    }
     const app_flower_info_t *info = app_game_flower_info(game);
     if (!info) {
         app_game_destroy(&game);
+#if defined(ESP_PLATFORM)
+        rf_bake_rest_profile_log(
+            prof_t0, prof_t_setup, prof_t_levels, prof_t_steady, prof_t_early,
+            (uint64_t)esp_timer_get_time(), prof_free_start, prof_free_setup,
+            prof_free_levels, prof_free_steady, prof_free_early,
+            rf_bake_spiram_free());
+#endif
         return;
     }
     const app_flower_timeline_t *tl = &info->timeline;
@@ -11054,6 +11115,13 @@ static void rf_bake_rest_plates(render_ctx_t *ctx)
     }
     if (!reached_rest) {
         app_game_destroy(&game);
+#if defined(ESP_PLATFORM)
+        rf_bake_rest_profile_log(
+            prof_t0, prof_t_setup, prof_t_levels, prof_t_steady, prof_t_early,
+            (uint64_t)esp_timer_get_time(), prof_free_start, prof_free_setup,
+            prof_free_levels, prof_free_steady, prof_free_early,
+            rf_bake_spiram_free());
+#endif
         return;
     }
 
@@ -11186,6 +11254,11 @@ static void rf_bake_rest_plates(render_ctx_t *ctx)
         }
     }
 
+#if defined(ESP_PLATFORM)
+    prof_t_setup = (uint64_t)esp_timer_get_time();
+    prof_free_setup = rf_bake_spiram_free();
+#endif
+
     /* 2. Bake settled ambient-level chain: base, glint mid and vignette
      * final plates, capturing petal layers at level 0 and the pre-petal patch
      * for every probed pixel. */
@@ -11257,6 +11330,11 @@ static void rf_bake_rest_plates(render_ctx_t *ctx)
     fast->rest_pre_petal = NULL;
     fast->rest_back_idx_bake = NULL;
     fast->rest_back_count = 0;
+
+#if defined(ESP_PLATFORM)
+    prof_t_levels = (uint64_t)esp_timer_get_time();
+    prof_free_levels = rf_bake_spiram_free();
+#endif
 
     /* 3. Classify back-confetti pixels under settled petals. */
     if (ok && nback) {
@@ -11354,6 +11432,11 @@ static void rf_bake_rest_plates(render_ctx_t *ctx)
         if (partial_off) { rf_psram_free(partial_off); partial_off = NULL; }
         if (partial_cnt) { rf_psram_free(partial_cnt); partial_cnt = NULL; }
     }
+
+#if defined(ESP_PLATFORM)
+    prof_t_steady = (uint64_t)esp_timer_get_time();
+    prof_free_steady = rf_bake_spiram_free();
+#endif
 
     /* 4. Bake exact early rest ticks (glinted mid + final) as deltas against
      * the settled chain at each tick ambient level. The runtime mid/final
@@ -11475,6 +11558,11 @@ static void rf_bake_rest_plates(render_ctx_t *ctx)
         }
     }
 
+#if defined(ESP_PLATFORM)
+    prof_t_early = (uint64_t)esp_timer_get_time();
+    prof_free_early = rf_bake_spiram_free();
+#endif
+
     fast->target = saved_target;
     fast->stride = saved_stride;
     fast->tw = saved_w;
@@ -11527,6 +11615,13 @@ static void rf_bake_rest_plates(render_ctx_t *ctx)
     if (final_cur) rf_psram_free(final_cur);
     memset(&fast->stats, 0, sizeof(fast->stats));
     app_game_destroy(&game);
+#if defined(ESP_PLATFORM)
+    rf_bake_rest_profile_log(
+        prof_t0, prof_t_setup, prof_t_levels, prof_t_steady, prof_t_early,
+        (uint64_t)esp_timer_get_time(), prof_free_start, prof_free_setup,
+        prof_free_levels, prof_free_steady, prof_free_early,
+        rf_bake_spiram_free());
+#endif
 }
 
 /* Bake the pre-sway SWAY_READY chains for ambient alpha levels matching rest.
