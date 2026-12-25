@@ -92,7 +92,7 @@ PYTHONPATH="$PWD/.tools/venv/lib/python3.12/site-packages" \
 - 摇曳快路径由 core 0 helper 任务与主任务按行切分（默认 split 260 行）；可用设备 RPC `swaycfg <prio> <split> [gcap]` 调试。
 - 资源：`assets_src/` 是烘焙好的图集（`petals.dat`、`hero.dat`、`fx.dat`）与预渲染帧（`prerender_v11.bin`、`prerender_scatter_v11.bin`）；Host 直接使用完整原始资源，设备端由 `tools/build_data_partition.py` 裁剪打包成 `flower_res`（`data`/`0x40`）分区镜像并在启动时按需读入 PSRAM。`assets_src/prepare_assets.py` 负责准备 Host 资源并集中定义设备端帧裁剪清单。
 - 固件保留 `CONFIG_SPIRAM_XIP_FROM_PSRAM=y`（app 仅 ~1.5 MiB，XIP 副本约 1.5 MB），把大块一次性数据移出 app 镜像，以便 16 MiB PSRAM 标准机也能启动并维持 30 fps 性能。
-- 真机自测（ESP-Mosaico，最终 R6L-11 固件）：主流程约 15–16 ms/帧，摇曳约 40 ms，轻点花语约 50 ms，回黑约 34 ms；开机约 3.4 秒完成首帧并标记健康（退出 Idea Run 卡住），后台预烘焙约 37 秒后进入 30 fps 稳定展示；设备端粒子表精简到 500 花瓣 / 300 亮片（Host 保留 1057 / 600，v11 视觉逐像素一致）。
+- 真机自测（ESP-Mosaico，最终 28f9066 固件）：开机约 3.4 秒离开 Idea Run 并标记健康，随即自动播放预渲染唤醒开场（约 3.4–6.1 秒，81 帧 show..reveal）；画面停在花束帧上完成后台烘焙（约 40 秒总就绪），之后进入实时 REST 交互；主流程约 15 ms/帧，摇曳约 40 ms，轻点花语约 50 ms，回黑约 33–34 ms；设备端粒子表 500 花瓣 / 300 亮片（Host 保留 1057 / 600，v11 视觉逐像素一致）。另：`assets_src/game_assets.json` 是固件资源打包要求的空清单，不要删除。
 
 ## 发布到 Mosaico Ideas
 
