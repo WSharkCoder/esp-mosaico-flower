@@ -11,6 +11,7 @@
 #include "../app_game/include/app_game.h"
 #include "private/game_config.h"
 #include "private/render_internal.h"
+#include "private/render_prerender.h"
 #include "raylib_lite_raylib.h"
 #if defined(ESP_PLATFORM)
 #include "esp_heap_caps.h"
@@ -47,6 +48,7 @@ typedef struct {
 #if defined(ESP_PLATFORM)
     bool heavy_init_pending;
     bool heavy_init_failed;
+    bool boot_intro_active;
     uint64_t boot_start_us;
 #endif
 } host_state_t;
@@ -682,7 +684,9 @@ static int initialize(void *value, const char *asset_root)
         return -1;
     }
     render_fast_prepare_sway_petals(&state->render, state->game);
+    (void)app_game_gesture_shake(state->game);
     state->heavy_init_pending = true;
+    state->boot_intro_active = true;
     const uint64_t now_us = (uint64_t)esp_timer_get_time();
     const uint64_t early_init_us =
         now_us >= state->boot_start_us ? now_us - state->boot_start_us : 0u;
@@ -796,6 +800,22 @@ static void update(void *value)
 {
     host_state_t *state = value;
 #if defined(ESP_PLATFORM)
+    if (state->heavy_init_pending && state->boot_intro_active) {
+        app_game_update(state->game);
+        const float design_t = app_game_read(state->game).design_t;
+        /* 81st 30 Hz tick after wake: 0.60 + 81/30 = 3.30 s (frame 80 shown). */
+        if (design_t > 3.29f) {
+            state->boot_intro_active = false;
+            const uint64_t now_us = (uint64_t)esp_timer_get_time();
+            const uint64_t intro_us =
+                now_us >= state->boot_start_us ? now_us - state->boot_start_us : 0u;
+            ESP_LOGI(FLOWER_PERF_LOG_TAG, "flower_boot boot_intro_done intro_ms=%lu",
+                     (unsigned long)((intro_us + 500u) / 1000u));
+            flower_device_heavy_init(state);
+            state->heavy_init_pending = false;
+        }
+        return;
+    }
     if (state->heavy_init_pending) {
         flower_device_heavy_init(state);
         state->heavy_init_pending = false;
@@ -840,9 +860,17 @@ static int render(void *value)
         BeginDrawing();
         if (!raylib_lite_raylib_frame_available()) {
             EndDrawing();
-            return -1;
+            return 0;
         }
-        raylib_lite_raylib_clear_background(BLACK);
+        if (state->boot_intro_active) {
+            render_fast_begin_frame(&state->render);
+            const app_game_snapshot_t snap = app_game_read(state->game);
+            if (!flower_prerender_try_draw(&state->render, &snap)) {
+                raylib_lite_raylib_clear_background(BLACK);
+            }
+        } else {
+            raylib_lite_raylib_clear_background(BLACK);
+        }
         EndDrawing();
         return 0;
     }
@@ -852,7 +880,7 @@ static int render(void *value)
     BeginDrawing();
     if (!raylib_lite_raylib_frame_available()) {
         EndDrawing();
-        return -1;
+        return 0;
     }
     render_fast_begin_frame(&state->render);
     const app_game_snapshot_t snap = app_game_read(state->game);
